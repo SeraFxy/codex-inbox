@@ -641,11 +641,21 @@ def note_answers(st, text, ts):
 
 
 PASTE_TAG_RE = re.compile(r'</?pasted_content(?:\s+id="[^"]*")?\s*>')
+PASTE_BLOCK_RE = re.compile(r'<pasted_content(?:\s+id="[^"]*")?\s*>(.*?)</pasted_content(?:\s+id="[^"]*")?\s*>', re.S)
+PASTE_DISPLAY_RE = re.compile(r"\[Pasted text #(\d+)(?: \+(\d+) lines?)?\]")
 
 
 def unwrap_paste(text):
     """Claude Code 把整段粘贴的文字包在 <pasted_content id="…"> 里；去掉标签，不然整条消息会被当成系统注入的跳过。"""
     return PASTE_TAG_RE.sub("", text) if "pasted_content" in (text or "") else text
+
+
+def collect_paste_blocks(st, text, ts):
+    if "_paste_blocks" in st and "<pasted_content" in text:
+        parts = PASTE_BLOCK_RE.split(text)
+        if len(parts) > 1:
+            parts[1::2] = [body.removeprefix("\n").removesuffix("\n") for body in parts[1::2]]
+            st["_paste_blocks"].append((ts, parts))
 
 
 # ---------------------------------------------------------------- 产出链接与图片
@@ -1226,8 +1236,10 @@ def is_injected(text):
 
 
 def on_final(st, text, ts):
-    if "_collect" in st and text.strip():
-        st["_collect"].append({"kind": "it", "ts": ts or 0, "text": reply_text(text)})
+    if "_collect" in st:
+        st.pop("_history_progress", None)
+        if text.strip():
+            st["_collect"].append({"kind": "it", "ts": ts or 0, "text": reply_text(text)})
     st["turn"] = "ended"
     st["last_kind"] = "final"
     st["final_ts"] = ts or st["final_ts"]
@@ -1244,6 +1256,20 @@ def on_final(st, text, ts):
     if g:
         st["goal"] = g
         st["goal_ts"] = ts or time.time()
+
+
+def collect_progress(st, text, ts):
+    if "_collect" in st and (body := reply_text(text)):
+        st.setdefault("_history_progress", []).append({"kind": "it", "ts": ts, "text": body, "progress": True})
+
+
+def collect_compaction(st, ts):
+    """把尚未结束的一轮中已发出的正文保留在压缩线前。"""
+    st["_collect"].extend(st.pop("_history_progress", ()))
+    st["turn_text"] = ""
+    marker = {"kind": "handoff", "ts": ts, "text": ""}
+    st["_collect"].append(marker)
+    return marker
 
 
 CLAUDE_KEYS = ('"type":"assistant"', '"type":"user"', '"type":"system"', '"type":"ai-title"',
@@ -1372,6 +1398,8 @@ def claude_line(st, line):
             on_final(st, st["turn_text"], ts)
         elif rec.get("subtype") == "compact_boundary":
             st["ctx_used"] = 0   # 压缩过了，等下一条回复再算
+            if "_collect" in st and not rec.get("isSidechain"):
+                st["_history_boundary"] = collect_compaction(st, ts)
         elif rec.get("subtype") == "away_summary":
             note_recap(st, rec.get("content"), ts)
         return
@@ -1390,7 +1418,9 @@ def claude_line(st, line):
                 bg.pop(a["taskId"], None)
             return
         if a.get("type") == "queued_command" and (a.get("origin") or {}).get("kind") == "human":
-            text = unwrap_paste(a.get("prompt") if isinstance(a.get("prompt"), str) else take_text(a.get("prompt")))
+            raw = take_text(a.get("prompt"))
+            collect_paste_blocks(st, raw, ts)
+            text = unwrap_paste(raw)
             if not is_injected(text):
                 note_answers(st, text, ts)
         return
@@ -1401,6 +1431,11 @@ def claude_line(st, line):
             text = clean_handoff(take_text(content))
             if text:
                 st["new_handoff"] = [ts, text]
+                if "_collect" in st:
+                    marker = st.pop("_history_boundary", None)
+                    if marker is None:   # 旧记录有交接但没有 compact_boundary
+                        marker = collect_compaction(st, ts)
+                    marker.update(text=text, summaryTs=ts)
             return
         if rec.get("isMeta"):
             return
@@ -1409,7 +1444,9 @@ def claude_line(st, line):
             st["turn"] = "running"
             st["last_kind"] = "tool"
             return
-        text = unwrap_paste(take_text(content))
+        raw = take_text(content)
+        collect_paste_blocks(st, raw, ts)
+        text = unwrap_paste(raw)
         if note_shell(st, text, ts):
             return
         if isinstance(content, list) and not text.lstrip().startswith(("<", "[Request interrupted")):
@@ -1427,6 +1464,7 @@ def claude_line(st, line):
             return
         if is_injected(text):
             return
+        st.pop("_history_boundary", None)
         st["n_prompts"] += 1
         if not st["first_prompt"]:
             st["first_prompt"] = text[:500]
@@ -1445,6 +1483,11 @@ def claude_line(st, line):
         blocks = content if isinstance(content, list) else []
         text = take_text(content)
         tools = [b.get("name", "") for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
+        finished = msg.get("stop_reason") in ("end_turn", "stop_sequence", "max_tokens")
+        if "_collect" in st and text.strip() and not rec.get("isMeta"):
+            st.pop("_history_boundary", None)
+            if tools or not finished:
+                collect_progress(st, text, ts)
         for b in blocks:
             if not (isinstance(b, dict) and b.get("type") == "tool_use"):
                 continue
@@ -1469,7 +1512,7 @@ def claude_line(st, line):
         if text.strip():
             st["turn_text"] = (st["turn_text"] + "\n" + text)[-8000:]
             st["last_kind"] = "assistant_text"
-            if msg.get("stop_reason") in ("end_turn", "stop_sequence", "max_tokens"):
+            if finished:
                 on_final(st, st["turn_text"], ts)
 
 
@@ -1478,7 +1521,7 @@ CODEX_KEYS = ('"session_meta"', '"task_started"', '"task_complete"', '"turn_abor
 
 
 def codex_line(st, line):
-    if not any(k in line for k in CODEX_KEYS):
+    if not any(k in line for k in CODEX_KEYS) and not ("_collect" in st and '"compacted"' in line):
         return
     try:
         rec = json.loads(line)
@@ -1489,6 +1532,10 @@ def codex_line(st, line):
     ts = parse_iso(rec.get("timestamp")) or 0
     if ts > st["last_ts"]:
         st["last_ts"] = ts
+    if typ == "compacted":
+        if "_collect" in st:
+            collect_compaction(st, ts)
+        return
     if typ == "session_meta":
         st["id"] = p.get("id") or st["id"]
         st["cwd"] = p.get("cwd") or st["cwd"]
@@ -1529,6 +1576,8 @@ def codex_line(st, line):
             note_answers(st, text, ts)
         elif p.get("role") == "assistant" and text.strip():
             st["progress_text"] = text[-1500:]
+            if p.get("phase") == "commentary":
+                collect_progress(st, text, ts)
             if st.get("thread_source") != "subagent":   # 子代理的回复是给主会话的，不是给你的（Claude 的 isSidechain 同理）
                 note_links(st, ts, text)
 
@@ -2033,6 +2082,7 @@ def auto_of(key):
 # ---------------------------------------------------------------- 历史消息（你发给 agent 的每一句话）
 
 CLAUDE_HISTORY = os.path.join(HOME, ".claude", "history.jsonl")
+CLAUDE_PASTE_CACHE = os.path.join(HOME, ".claude", "paste-cache")
 _threads_cache = {"at": 0, "map": {}}
 
 
@@ -2049,6 +2099,18 @@ def codex_threads():
             log("读 Codex 线程表失败：%s" % e)
         _threads_cache.update(at=time.time(), map=found)
     return _threads_cache["map"]
+
+
+def claude_text_pastes(record):
+    pastes = record.get("pastedContents")
+    if not isinstance(pastes, dict):
+        return {}
+    return {k: v for k, v in pastes.items() if isinstance(v, dict) and v.get("type") == "text"}
+
+
+def claude_inline_pastes(pastes):
+    # 搜索索引原来给每一段内联粘贴留 4000 字。继续用这份文字计算已有消息的 ID。
+    return [v["content"][:4000] for v in pastes.values() if isinstance(v.get("content"), str) and v["content"]]
 
 
 def sync_prompts(conn):
@@ -2080,9 +2142,7 @@ def sync_prompts(conn):
             except ValueError:
                 continue
             text = r.get("display") or ""
-            pasted = r.get("pastedContents") or {}
-            extra = [v.get("content", "")[:4000] for v in (pasted.values() if isinstance(pasted, dict) else [])
-                     if isinstance(v, dict) and v.get("type") == "text" and v.get("content")]
+            extra = claude_inline_pastes(claude_text_pastes(r))
             if text.startswith("/") and len(text) < 40 and not extra:
                 continue
             if text.startswith("!"):  # 终端里直接跑的命令，不是对 AI 说的话
@@ -2340,6 +2400,9 @@ def merge_batches(items, gap=3):
         prev = out[-1] if out else None
         if prev and prev["key"] == it["key"] and abs(prev["ts"] - it["ts"]) <= gap:
             a, b = (prev, it) if prev["ts"] <= it["ts"] else (it, prev)
+            if "_history_text" in a or "_history_text" in b:
+                prev["_history_text"] = a.get("_history_text", a["text"]) + "\n" + b.get("_history_text", b["text"])
+                prev["missingPaste"] = a.get("missingPaste", False) or b.get("missingPaste", False)
             prev["text"] = a["text"] + "\n" + b["text"]
             prev["_first_ts"] = min(prev.get("_first_ts", prev["ts"]), it["ts"])
             prev["images"] = a.get("images", []) + b.get("images", [])
@@ -2420,7 +2483,7 @@ GOAL_STATUS = {"active": "进行中", "paused": "已暂停", "blocked": "卡住�
                "budget_limited": "预算用完暂停", "complete": "已完成"}
 
 
-def prompt_rows_to_items(conn, rows, now):
+def prompt_rows_to_items(conn, rows, now, restored_pastes=None):
     titles, _ = codex_extras()
     threads = codex_threads()
     names, tags, moved = name_map(conn), tag_map(conn), load_moved(conn)
@@ -2450,10 +2513,13 @@ def prompt_rows_to_items(conn, rows, now):
             "resume": ("cd %s && claude --resume %s" % (shell_quote(r["cwd"] or HOME), sid)) if tool == "claude"
                       else "codex resume %s" % sid,
         })
+        if restored_pastes and r["id"] in restored_pastes:
+            out[-1]["_history_text"], out[-1]["missingPaste"] = restored_pastes[r["id"]]
     attach_images(conn, out)
     items = merge_batches(out)
     for it in items:
         it["id"] = history_id("you", it.pop("_first_ts", it["ts"]) or 0, it["text"])
+        it["text"] = it.pop("_history_text", it["text"])
     return items
 
 
@@ -2649,34 +2715,116 @@ def search_sessions(conn, q, limit=50, offset=0, tool="", cross=True, handoff=Fa
     return res
 
 
-_TRANSCRIPTS = {}   # 会话的对话记录文件 -> (文件大小和修改时间, 它每一轮的回复)
+def claude_paste_text(paste, by_hash):
+    content = paste.get("content")
+    if isinstance(content, str) and content:
+        return content
+    digest = paste.get("contentHash")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{16}", digest):
+        return ""
+    try:
+        with open(os.path.join(CLAUDE_PASTE_CACHE, digest + ".txt"), "rb") as f:
+            data = f.read()
+        if hashlib.sha256(data).hexdigest().startswith(digest):
+            return data.decode("utf-8")
+    except (OSError, UnicodeError):
+        pass
+    return by_hash.get(digest, "")
 
 
-def transcript_replies(tool, paths):
-    """重读对话记录，取它每一轮最后的回复和压缩时的交接（和扫描用同一套解析，不调 AI）。文件没变就用上次读的"""
-    sig = tuple((p, st.st_size, st.st_mtime) for p in paths for st in [safe_stat(p)] if st)
-    got = _TRANSCRIPTS.get(tuple(paths))
+def claude_paste_overrides(key, rows, blocks):
+    """用输入历史的粘贴记录还原正文。缓存清理后，同一会话里的粘贴原文也可以按哈希找回。"""
+    pending = {(r["ts"], r["text"]): r["id"] for r in rows if PASTE_DISPLAY_RE.search(r["text"])}
+    if not pending:
+        return {}
+    sid = key.split(":", 1)[1]
+    originals = {}
+    try:
+        with open(CLAUDE_HISTORY, encoding="utf-8", errors="replace") as history:
+            for line in history:
+                if sid not in line or '"pastedContents"' not in line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if r.get("sessionId") == sid and isinstance(r.get("timestamp"), (int, float)):
+                    display = r.get("display") or ""
+                    pastes = claude_text_pastes(r)
+                    old_text = "\n".join([display] + claude_inline_pastes(pastes))[:8000]
+                    row = (r["timestamp"] / 1000, old_text)
+                    if row in pending:
+                        originals[row] = (display, pastes)
+    except OSError:
+        pass
+    by_hash = {hashlib.sha256(body.encode("utf-8", "surrogatepass")).hexdigest()[:16]: body
+               for _, parts in blocks for body in parts[1::2]}
+    out = {}
+    for row, ident in pending.items():
+        ts, text = row
+        display, pastes = originals.get(row, (text, {}))
+        matches = list(PASTE_DISPLAY_RE.finditer(display))
+        if pastes:
+            bodies = [claude_paste_text(pastes.get(m[1], {}), by_hash) for m in matches]
+        else:
+            bodies = recover_claude_paste_blocks(ts, display, matches, blocks)
+        parts = iter(bodies)
+        full = PASTE_DISPLAY_RE.sub(lambda m: next(parts) or m[0], display)
+        missing = any(not body and (row not in originals or m[1] in pastes) for m, body in zip(matches, bodies))
+        out[ident] = (full, missing)
+    return out
+
+
+def recover_claude_paste_blocks(ts, display, matches, blocks):
+    """输入历史缺条目时，只有同一时刻、粘贴位置和行数都能对上的一条记录才可补回。"""
+    surrounding = [part.strip() for part in PASTE_DISPLAY_RE.split(display)[::3]]
+    candidates = set()
+    for at, parts in blocks:
+        if abs(at - ts) > 2 or [part.strip() for part in parts[::2]] != surrounding:
+            continue
+        pasted = tuple(parts[1::2])
+        if all(m[2] is None or str(p.count("\n")) == m[2] for m, p in zip(matches, pasted)):
+            candidates.add(pasted)
+    return candidates.pop() if len(candidates) == 1 else ("",) * len(matches)
+
+
+_TRANSCRIPTS = {}   # 会话的对话记录文件 -> (文件大小和修改时间, 回复和粘贴原文)
+
+
+def transcript_paths(tool, sid, indexed):
+    paths = [p for p in indexed if os.path.isfile(p)]
+    if paths or not UUID_RE.fullmatch(sid):
+        return paths
+    if tool == "claude":
+        return glob.glob(os.path.join(CLAUDE_PROJECTS, "*", sid + ".jsonl"))
+    if tool == "codex":
+        return (glob.glob(os.path.join(CODEX_HOME, "sessions", "*", "*", "*", "*-" + sid + ".jsonl"))
+                or glob.glob(os.path.join(CODEX_HOME, "archived_sessions", "*-" + sid + ".jsonl")))
+    return []
+
+
+def transcript_history(tool, paths):
+    """重读对话记录，取每轮回复、压缩前的过程消息和粘贴原文。文件没变就用上次读的。"""
+    key = tool, tuple(paths)
+    sig = tuple((p, st.st_size, st.st_mtime_ns) for p in paths for st in [safe_stat(p)] if st)
+    got = _TRANSCRIPTS.get(key)
     if got and got[0] == sig:
         return got[1]
-    out = []
+    out, pastes = [], []
     for p, _, _ in sorted(sig, key=lambda x: x[2]):
         st = new_state(tool, "", p)
-        st["_collect"], st["_dry"], seen = out, True, None
+        st["_collect"], st["_dry"], st["_paste_blocks"] = out, True, pastes
         parse = claude_line if tool == "claude" else codex_line
         try:
             with open(p, encoding="utf-8", errors="replace") as f:
                 for line in f:
                     parse(st, line)
-                    ho = st.get("new_handoff")
-                    if ho and ho is not seen:
-                        seen = ho
-                        out.append({"kind": "handoff", "ts": ho[0], "text": ho[1]})
         except OSError:
             continue
     if len(_TRANSCRIPTS) > 16:
         _TRANSCRIPTS.pop(next(iter(_TRANSCRIPTS)))
-    _TRANSCRIPTS[tuple(paths)] = (sig, out)
-    return out
+    _TRANSCRIPTS[key] = (sig, (out, pastes))
+    return out, pastes
 
 
 def history_id(*parts):
@@ -4982,11 +5130,15 @@ class Handler(BaseHTTPRequestHandler):
             history = q.get("favorites") == ["1"]
             with APP.lock:
                 rows = APP.conn.execute("SELECT * FROM prompts WHERE session_key=? ORDER BY ts", (key,)).fetchall()
-                you = [{"kind": "you", "id": x["id"], "ts": x["ts"], "text": x["text"], "images": x.get("images") or []}
-                       for x in prompt_rows_to_items(APP.conn, rows, time.time())]
                 paths = [r["path"] for r in APP.conn.execute("SELECT path FROM files WHERE session_key=?", (key,))]
                 favorites = message_favorites(APP.conn, key) if history and key else []
-            its = transcript_replies(key.split(":", 1)[0], paths) if ":" in key else []
+            tool, _, sid = key.partition(":")
+            its, blocks = transcript_history(tool, transcript_paths(tool, sid, paths))
+            pastes = claude_paste_overrides(key, rows, blocks) if tool == "claude" else None
+            with APP.lock:
+                you = [{"kind": "you", "id": x["id"], "ts": x["ts"], "text": x["text"], "images": x["images"],
+                        "missingPaste": x.get("missingPaste", False)}
+                       for x in prompt_rows_to_items(APP.conn, rows, time.time(), pastes)]
             items = sorted(you + its, key=lambda x: (x["ts"] or 0, x["kind"] != "you"))
             result = {"items": [dict(m, id=history_id("it", m["ts"] or 0, m["text"])) if m["kind"] == "it" else m for m in items],
                       "you": len(you), "it": sum(1 for x in its if x["kind"] == "it")}
