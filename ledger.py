@@ -31,7 +31,9 @@ import sys
 import threading
 import time
 import traceback
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import NamedTuple
 from urllib.parse import parse_qs, quote as quote_url, unquote as unquote_url, urlparse
 from urllib.request import Request, urlopen
 from web_titles import canonical_web_url, fetch_web_title
@@ -1990,7 +1992,8 @@ def codex_extras():
                         r = json.loads(line)
                     except ValueError:
                         continue
-                    if r.get("id") and r.get("thread_name"):
+                    if (isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"]
+                            and isinstance(r.get("thread_name"), str)):
                         titles[r["id"]] = r["thread_name"]
         except OSError:
             pass
@@ -2083,22 +2086,46 @@ def auto_of(key):
 
 CLAUDE_HISTORY = os.path.join(HOME, ".claude", "history.jsonl")
 CLAUDE_PASTE_CACHE = os.path.join(HOME, ".claude", "paste-cache")
-_threads_cache = {"at": 0, "map": {}}
+_threads_cache = {"at": 0, "signature": None, "map": {}}
+CODEX_USER_SOURCES = ("vscode", "cli")
+
+
+class CodexThread(NamedTuple):
+    source: str
+    cwd: str
+    title: str
+    name: str
+    updated_at: float
 
 
 def codex_threads():
-    """Codex 线程元信息：{id: (source, cwd, title)}，5 分钟缓存。"""
-    if time.time() - _threads_cache["at"] > 300:
+    """Codex 会话元信息。会话改名可能只写入 WAL，数据库或 WAL 变化后重新读取。"""
+    path = os.path.join(CODEX_HOME, "state_5.sqlite")
+    signature = tuple((st.st_mtime_ns, st.st_size) if st else None
+                      for st in (safe_stat(path), safe_stat(path + "-wal")))
+    if signature != _threads_cache["signature"] or time.time() - _threads_cache["at"] > 300:
         found = {}
         try:
-            c = sqlite3.connect("file:%s?mode=ro" % os.path.join(CODEX_HOME, "state_5.sqlite"), uri=True, timeout=2)
-            for tid, source, cwd, title in c.execute("SELECT id, source, cwd, title FROM threads"):
-                found[tid] = (source or "", cwd or "", title or "")
-            c.close()
+            with closing(sqlite3.connect("file:%s?mode=ro" % path, uri=True, timeout=2)) as c:
+                columns = {r[1] for r in c.execute("PRAGMA table_info(threads)")}
+                name = "COALESCE(name, '')" if "name" in columns else "''"
+                updated_at = "COALESCE(updated_at, 0)" if "updated_at" in columns else "0"
+                sql = "SELECT id, source, cwd, title, %s, %s FROM threads" % (name, updated_at)
+                for tid, source, cwd, title, name, updated_at in c.execute(sql):
+                    found[tid] = CodexThread(source or "", cwd or "", title or "", name.strip(), updated_at)
         except sqlite3.Error as e:
             log("读 Codex 线程表失败：%s" % e)
-        _threads_cache.update(at=time.time(), map=found)
+        _threads_cache.update(at=time.time(), signature=signature, map=found)
     return _threads_cache["map"]
+
+
+def codex_title(thread, index_title):
+    return (thread.name if thread else "") or (index_title or "").strip() or readable(thread.title if thread else "")
+
+
+def codex_user_thread(sid):
+    thread = codex_threads().get(sid)
+    return thread if thread and thread.source in CODEX_USER_SOURCES else None
 
 
 def claude_text_pastes(record):
@@ -2172,8 +2199,8 @@ def sync_prompts(conn):
         rows = []
     for tid, item_id, cms, item_json in rows:
         last_ms = max(last_ms, cms or 0)
-        source, cwd, title = threads.get(tid, ("", "", ""))
-        if source not in ("vscode", "cli"):
+        thread = threads.get(tid)
+        if not thread or thread.source not in CODEX_USER_SOURCES:
             continue
         try:
             item = json.loads(item_json)
@@ -2184,7 +2211,7 @@ def sync_prompts(conn):
             continue
         cur = conn.execute("INSERT OR IGNORE INTO prompts VALUES (?, ?, 'codex', ?, ?, ?, ?, ?)",
                            ("codex:" + item_id, "codex:" + tid, (cms or 0) / 1000.0, text[:8000],
-                            project_of(cwd), cwd, title))
+                            project_of(thread.cwd), thread.cwd, thread.title))
         added += cur.rowcount
     meta_set(conn, "hist_codex_ms", last_ms)
     if added:
@@ -2207,7 +2234,8 @@ def sync_codex_links(conn):
         log("读 Codex 回复失败：%s" % e)
         return
     for tid, cms, item_json in rows:
-        if threads.get(tid, ("",))[0] not in ("vscode", "cli"):
+        thread = threads.get(tid)
+        if not thread or thread.source not in CODEX_USER_SOURCES:
             continue
         try:
             text = json.loads(item_json).get("text") or ""
@@ -2417,6 +2445,8 @@ def session_known(conn, key):
     tool, _, sid = key.partition(":")
     if tool not in ("claude", "codex") or not sid:
         return False
+    if tool == "codex" and codex_user_thread(sid):
+        return True
     return any(conn.execute("SELECT 1 FROM " + table + " WHERE " + col + "=? LIMIT 1", (key,)).fetchone()
                for table, col in (("sessions", "key"), ("prompts", "session_key"), ("links", "session_key"),
                                   ("goals", "session_key"), ("handoffs", "session_key"), ("ai_notes", "session_key")))
@@ -2494,7 +2524,7 @@ def prompt_rows_to_items(conn, rows, now, restored_pastes=None):
         if names.get(r["session_key"]):
             pass
         elif tool == "codex":
-            title = readable(titles.get(sid)) or readable(threads.get(sid, ("", "", ""))[2]) or title
+            title = codex_title(threads.get(sid), titles.get(sid)) or title
         elif not title:
             got = conn.execute("SELECT data FROM sessions WHERE key=?", (r["session_key"],)).fetchone()
             if got:
@@ -2621,10 +2651,43 @@ def handoff_snippet(text, q):
     return ("…" if a else "") + out + ("…" if max(at, 0) + 320 < len(text) else "")
 
 
+def matching_session_titles(conn, terms, tool):
+    """用当前标题找会话，即使这条会话还没有收录任何原话。"""
+    words = [w.casefold() for w in terms]
+
+    def matches(title):
+        folded = "".join(title.casefold().split())
+        return all(w in folded for w in words)
+
+    names = name_map(conn)
+    out = {key: (title, 0) for key, title in names.items()
+           if (tool not in ("codex", "claude") or key.startswith(tool + ":"))
+           and matches(title) and session_known(conn, key)}
+    if tool != "claude":
+        index, _ = codex_extras()
+        threads = codex_threads()
+        for sid in threads.keys() | index.keys():
+            thread = threads.get(sid)
+            if thread and thread.source not in CODEX_USER_SOURCES:
+                continue
+            key = "codex:" + sid
+            title = names.get(key) or codex_title(thread, index.get(sid))
+            if title and matches(title) and (thread or session_known(conn, key)):
+                out[key] = (title, thread.updated_at if thread else 0)
+    if tool != "codex":
+        for key, ts, custom, generated in conn.execute(
+                "SELECT key, last_activity, json_extract(data, '$.custom_title'), json_extract(data, '$.ai_title') "
+                "FROM sessions WHERE key GLOB 'claude:*' AND COALESCE(json_extract(data, '$.entrypoint'), '') NOT LIKE 'sdk%'"):
+            title = names.get(key) or custom or readable(generated)
+            if title and matches(title):
+                out[key] = (title, ts or 0)
+    return out
+
+
 def search_sessions(conn, q, limit=50, offset=0, tool="", cross=True, handoff=False):
     """按会话汇总：有命中的会话按最近一次命中排序，每个会话带最多 3 条命中预览。tool = claude / codex 时只看这个工具的。
     cross：搜第一页时顺带搜产出物，带回总数和前 3 个，页面上两边一起列（不用先想清楚是你说的还是 AI 给的）。
-    handoff：也搜 Claude 压缩时的交接、AI 问你的 ❓、替你定的 🧭、📌 状态和目标（「全部」标签用）。
+    handoff：「全部」也搜当前会话标题、压缩摘要、AI 问你的 ❓、替你定的 🧭、📌 状态和目标。标题匹配排在其他会话前面。
     只在这些里对上的会话，命中数记 0，排序按它们写的时间。搜的是一个链接或编号时，也列给过它的会话（AI 的回复正文不进索引）。"""
     now = time.time()
     terms = search_words(q)
@@ -2655,6 +2718,8 @@ def search_sessions(conn, q, limit=50, offset=0, tool="", cross=True, handoff=Fa
     hwhere = " AND ".join(["text LIKE ? ESCAPE '\\'"] * len(words))
     gwhere = " AND ".join(["(COALESCE(goal, '') || ' ' || COALESCE(criteria, '')) LIKE ? ESCAPE '\\'"] * len(words))
     hargs = [_like(w) for w in words]
+    title_hits = matching_session_titles(conn, words, tool) if words else {}
+    cte, order = "", "last_ts DESC, session_key"
     if words:
         parts = [grouped]
         if tool != "codex":
@@ -2665,18 +2730,33 @@ def search_sessions(conn, q, limit=50, offset=0, tool="", cross=True, handoff=Fa
         if target:
             parts.append("SELECT session_key, 0, ts FROM links l WHERE (" + target[0] + ")" + tw)
             gargs += target[1] + targ
+        if title_hits:
+            cte = "WITH title_hits AS (SELECT key AS session_key, value AS ts FROM json_each(?)) "
+            parts.append("SELECT t.session_key, 0, MAX(t.ts, COALESCE(s.last_activity, 0), "
+                         "COALESCE((SELECT MAX(ts) FROM prompts p WHERE p.session_key=t.session_key), 0), "
+                         "COALESCE((SELECT MAX(ts) FROM links l WHERE l.session_key=t.session_key), 0)) "
+                         "FROM title_hits t LEFT JOIN sessions s ON s.key=t.session_key")
+            gargs.insert(0, json.dumps({key: ts for key, (_, ts) in title_hits.items()}))
+            order = "session_key IN (SELECT session_key FROM title_hits) DESC, " + order
         grouped = "SELECT session_key, SUM(hits) AS hits, MAX(last_ts) AS last_ts FROM (" + " UNION ALL ".join(parts) + ") GROUP BY session_key"
-    total = conn.execute("SELECT COUNT(*) FROM (" + grouped + ")", gargs).fetchone()[0] if words else prompt_total
-    rows = conn.execute(grouped + " ORDER BY last_ts DESC LIMIT ? OFFSET ?", gargs + [limit, offset]).fetchall()
+    total = conn.execute(cte + "SELECT COUNT(*) FROM (" + grouped + ")", gargs).fetchone()[0] if words else prompt_total
+    rows = conn.execute(cte + grouped + " ORDER BY " + order + " LIMIT ? OFFSET ?", gargs + [limit, offset]).fetchall()
     out = []
     for r in rows:
         key = r["session_key"]
+        title_hit = title_hits.get(key)
         ex = session_extras(conn, key)
         label_hit = any(word and word in label.casefold() for word in labels for label in ex["labels"])
         n = conn.execute("SELECT COUNT(*) FROM prompts WHERE session_key=?", (key,)).fetchone()[0]
-        extra = (" AND " + " AND ".join(conds)) if conds else ""
+        hits = r["hits"]
+        where, preview_args = " AND ".join(conds), args
+        if title_hit:
+            where, preview_args = hwhere, hargs
+            # 标题和原话分别计数，旧的标题快照不能让一条原话算作命中。
+            hits = conn.execute("SELECT COUNT(*) FROM prompts WHERE session_key=? AND " + where, [key] + preview_args).fetchone()[0]
+        extra = " AND " + where if where else ""
         prev = conn.execute("SELECT * FROM prompts WHERE session_key=?" + extra + " ORDER BY ts DESC LIMIT ?",
-                            [key] + args + [8 if conds else 4]).fetchall() if r["hits"] or label_hit or not conds else []
+                            [key] + preview_args + [8 if conds else 4]).fetchall() if hits or label_hit or not conds else []
         items = prompt_rows_to_items(conn, prev, now)[:3 if conds else 1]
         if items:
             head = items[0]
@@ -2699,10 +2779,10 @@ def search_sessions(conn, q, limit=50, offset=0, tool="", cross=True, handoff=Fa
                     notes.append({"kind": "link", "ts": x["ts"] or 0, "url": x["url"], "text": link_name(x["url"]) + ("：" + x["ctx"] if x["ctx"] else "")})
             for note in notes:
                 note["id"] = history_id(note["kind"], note["ts"], note["text"])
-        out.append({"key": key, "title": head["title"], "project": head["project"], "projectKey": head["projectKey"],
+        out.append({"key": key, "title": title_hit[0] if title_hit else head["title"], "project": head["project"], "projectKey": head["projectKey"],
                     "color": head["color"], "tool": head["tool"], "toolLabel": head["toolLabel"], "auto": head["auto"], "count": n,
-                    "hits": r["hits"], "lastTs": r["last_ts"], "lastText": fmt_time(r["last_ts"], now), "resume": head["resume"],
-                    "goal": ex["goal"], "linksTotal": ex["linksTotal"], "labels": ex["labels"], "labelHit": label_hit,
+                    "hits": hits, "lastTs": r["last_ts"], "lastText": fmt_time(r["last_ts"], now), "resume": head["resume"],
+                    "goal": ex["goal"], "linksTotal": ex["linksTotal"], "labels": ex["labels"], "labelHit": label_hit, "titleHit": bool(title_hit),
                     "handoff": ho, "notes": notes,
                     "preview": [{"id": it["id"], "ts": it["ts"], "timeText": it["timeText"], "text": it["text"], "images": it["images"]}
                                 for it in items]})
@@ -3065,16 +3145,23 @@ def session_briefs(conn, keys, now):
     out = {}
     for x in prompt_rows_to_items(conn, rows, now) if rows else []:
         out[x["key"]] = {k: x[k] for k in ("key", "title", "project", "projectKey", "color", "tool", "toolLabel", "auto")}
-    for k in keys:
-        if k not in out:
-            tool = k.split(":", 1)[0]
+    missing = [k for k in keys if k not in out]
+    if missing:
+        names, tags, moved = name_map(conn), tag_map(conn), load_moved(conn)
+        titles, _ = codex_extras()
+        threads = codex_threads()
+        for k in missing:
+            tool, _, sid = k.partition(":")
             got = conn.execute("SELECT data FROM sessions WHERE key=?", (k,)).fetchone()
             st = json.loads(got["data"]) if got else {}
-            project = load_moved(conn).get(k) or project_of(st.get("cwd") or "")
-            label, color = tag_of(tag_map(conn), project)
-            out[k] = {"key": k, "title": name_map(conn).get(k) or st.get("custom_title") or readable(st.get("ai_title")) or "（未命名会话）",
-                      "project": label, "projectKey": project, "color": color, "tool": tool,
-                      "toolLabel": "Claude" if tool == "claude" else "Codex", "auto": auto_of(k)}
+            thread = threads.get(sid) if tool == "codex" else None
+            native_title = codex_title(thread, titles.get(sid)) if tool == "codex" else ""
+            title = names.get(k) or native_title or st.get("custom_title") or readable(st.get("ai_title"))
+            cwd = st.get("cwd") or (thread.cwd if thread else "")
+            project = moved.get(k) or project_of(cwd)
+            label, color = tag_of(tags, project)
+            out[k] = {"key": k, "title": title or "（未命名会话）", "project": label, "projectKey": project,
+                      "color": color, "tool": tool, "toolLabel": "Claude" if tool == "claude" else "Codex", "auto": auto_of(k)}
     return out
 
 
@@ -3564,7 +3651,8 @@ def make_item(st, now, cfg, ov, sched, titles, goals, ctx, historical=False):
             status, has_status = rs, True
     goal_obj = st.get("goal") or {}
     codex_goal = goals.get(st["id"], {}) if st["tool"] == "codex" else {}
-    title = (ctx["names"].get(key) or st.get("custom_title") or readable(titles.get(st["id"])) or readable(st.get("ai_title")) or goal_obj.get("goal")
+    native_title = codex_title(ctx["threads"].get(st["id"]), titles.get(st["id"])) if st["tool"] == "codex" else ""
+    title = (ctx["names"].get(key) or native_title or st.get("custom_title") or readable(st.get("ai_title")) or goal_obj.get("goal")
              or prompt_title(st.get("first_prompt"))
              or "（无标题）")
     home, home_dir, home_mine = project_info(st.get("cwd"))
@@ -4060,32 +4148,36 @@ def history_task_detail(conn, cfg, key, now=None):
     goal = conn.execute("SELECT * FROM goals WHERE session_key=?", (key,)).fetchone()
     handoff = conn.execute("SELECT ts, substr(text, 1, 3000) AS head FROM handoffs WHERE session_key=?", (key,)).fetchone()
     moved = load_moved(conn)
+    headline = ""
     if row:
         st = json.loads(row["data"])
     else:
         tool, sid = key.split(":", 1)
         st = new_state(tool, sid, "")
         brief = session_briefs(conn, [key], now)[key]
+        thread = codex_user_thread(sid) if tool == "codex" else None
         first = conn.execute("SELECT text FROM prompts WHERE session_key=? ORDER BY ts LIMIT 1", (key,)).fetchone()
         last = conn.execute("SELECT text, ts, cwd FROM prompts WHERE session_key=? ORDER BY ts DESC LIMIT 1", (key,)).fetchone()
         st["custom_title"] = brief["title"]
+        st["cwd"] = thread.cwd if thread else ""
         output_ts = conn.execute("SELECT MAX(ts) FROM links WHERE session_key=?", (key,)).fetchone()[0]
         st["last_ts"] = max((last["ts"] if last else 0) or 0, (goal["at"] if goal else 0) or 0,
-                            (handoff["ts"] if handoff else 0) or 0, output_ts or 0)
+                            (handoff["ts"] if handoff else 0) or 0, output_ts or 0, thread.updated_at if thread else 0)
+        headline = "会话标题来自 Codex" if thread and not (last or goal or handoff or output_ts) else "台账保留了这个会话的历史记录"
         if last:
             st.update(cwd=last["cwd"], last_user_ts=last["ts"], last_prompt=last["text"],
                       first_prompt=first["text"], n_prompts=conn.execute(
                           "SELECT COUNT(*) FROM prompts WHERE session_key=?", (key,)).fetchone()[0])
             moved.setdefault(key, brief["projectKey"])
-    ctx = {"names": name_map(conn), "tags": tag_map(conn), "moved": moved, "links": links,
+    ctx = {"names": name_map(conn), "threads": codex_threads(), "tags": tag_map(conn), "moved": moved, "links": links,
            "out_favs": set(meta_keys(conn, "out_favs")), "live": {}, "bangs": {},
            "goals": {key: dict(goal)} if goal else {}, "ask_dismiss": {},
            "handoffs": {key: handoff["ts"]} if handoff else {},
            "ho_goals": {key: handoff_goal(handoff["head"])} if handoff else {}}
     override = conn.execute("SELECT * FROM overrides WHERE key=?", (key,)).fetchone()
     item = make_item(st, now, cfg, override, None, titles, goals, ctx, historical=True)
-    if not row:
-        item["headline"] = "台账保留了这个会话的历史记录"
+    if headline:
+        item["headline"] = headline
     pinned = conn.execute("SELECT 1 FROM session_topics WHERE session_key=?", (key,)).fetchone() is not None
     topic = saved_session_topic(conn, key) if pinned else topic_by_tag(
         conn, load_topics(conn), item["projectKey"], st.get("hashtags") or [], now, create=False)
@@ -4107,7 +4199,7 @@ def build_board(conn, cfg, now=None):
                 r["status"] != "pending" and cur["status"] != "pending" and (r["done_at"] or 0) > (cur["done_at"] or 0)):
             scheds[r["session_key"]] = r
     items, hidden, hashtags = [], [], {}
-    ctx = {"names": name_map(conn), "tags": tag_map(conn), "moved": load_moved(conn), "links": board_links(conn, now),
+    ctx = {"names": name_map(conn), "threads": codex_threads(), "tags": tag_map(conn), "moved": load_moved(conn), "links": board_links(conn, now),
            "out_favs": set(meta_keys(conn, "out_favs")), "live": claude_live(), "bangs": claude_bangs(),
            "goals": {r["session_key"]: dict(r) for r in conn.execute("SELECT * FROM goals")},
            "handoffs": {r["session_key"]: r["ts"] for r in conn.execute("SELECT session_key, ts FROM handoffs")},
@@ -4414,10 +4506,11 @@ def open_session(conn, key):
         st = json.loads(row["data"])
     else:
         p = conn.execute("SELECT cwd FROM prompts WHERE session_key=? LIMIT 1", (key,)).fetchone()
-        if not p or ":" not in key:
+        tool, _, sid = key.partition(":")
+        thread = codex_user_thread(sid) if tool == "codex" else None
+        if not (p or thread) or not sid:
             return False, "找不到这个会话"
-        tool, sid = key.split(":", 1)
-        st = {"tool": tool, "id": sid, "cwd": p["cwd"], "turn": "ended", "last_ts": 0}
+        st = {"tool": tool, "id": sid, "cwd": p["cwd"] if p else thread.cwd, "turn": "ended", "last_ts": 0}
     if st["tool"] == "codex":
         if not UUID_RE.match(st["id"]):
             return False, "会话 ID 不对"
@@ -5797,7 +5890,8 @@ def backfill_media():
     r = run(["grep", "-l", "-r", "--include=*.jsonl", '"input_image"', os.path.join(CODEX_HOME, "sessions")], timeout=900)
     for path in (r.stdout or "").splitlines():
         tid = session_id_from_path("codex", path)
-        if threads.get(tid, ("",))[0] not in ("vscode", "cli"):
+        thread = threads.get(tid)
+        if not thread or thread.source not in CODEX_USER_SOURCES:
             continue
         st = {}
         try:
@@ -5877,7 +5971,7 @@ def backfill_outputs():
     if meta_get(conn, "outputs_backfill_v1"):
         return
     threads = codex_threads()
-    subs = ["codex:" + tid for tid, th in threads.items() if th[0].startswith('{"subagent"')]
+    subs = ["codex:" + tid for tid, th in threads.items() if th.source.startswith('{"subagent"')]
     for i in range(0, len(subs), 500):   # 以前从 Codex 子代理记下的，子代理的回复不是给你的
         conn.execute("DELETE FROM links WHERE session_key IN (%s)" % ",".join("?" * len(subs[i:i + 500])), subs[i:i + 500])
     conn.commit()
@@ -5910,14 +6004,14 @@ def backfill_outputs():
             if not rows:
                 break
             for tid, cms, item_json in rows:
-                th = threads.get(tid, ("", "", ""))
-                if th[0] not in ("vscode", "cli"):
+                thread = threads.get(tid)
+                if not thread or thread.source not in CODEX_USER_SOURCES:
                     continue
                 try:
                     text = json.loads(item_json).get("text") or ""
                 except ValueError:
                     continue
-                st = {"cwd": th[1]}
+                st = {"cwd": thread.cwd}
                 note_links(st, (cms or 0) / 1000.0, text)
                 flush_media(conn, "codex:" + tid, st)
             conn.commit()

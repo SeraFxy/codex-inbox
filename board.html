@@ -4924,7 +4924,7 @@ function scard(s, si, faces) {
   const id = "hs-" + domId(s.key), key = "clips[" + clip(s.key) + "]", hit = firstHit(s);
   const items = open ? (full ? full.items : []) : s.preview;
   const fk = faces[s.key];
-  const meta = [hq && s.hits ? "命中 " + s.hits : "", hq && s.labelHit ? "标签匹配" : "", hq && s.handoff ? "压缩摘要里有" : "",
+  const meta = [hq && s.titleHit ? "标题匹配" : "", hq && s.hits ? "命中 " + s.hits : "", hq && s.labelHit ? "标签匹配" : "", hq && s.handoff ? "压缩摘要里有" : "",
     s.count + " 句", s.lastTs ? when(s.lastTs) : s.lastText].filter(Boolean).join(" · ");
   const more = open ? "收起" + ico("up") : (s.count > 1 ? "展开全部 " + s.count + " 句" : "展开") + (s.goal ? "和目标" : "") + ico("down");
   // 命中不止一条时，每条都能单独跳过去；只有一条就用底部的按钮
@@ -4935,7 +4935,7 @@ function scard(s, si, faces) {
     (open ? sessExtra(full) : "") +
     '<div class="hlines">' + items.map((it, i) => line(it, (open ? "f" : "p") + si + "_" + i, s.key, each)).join("") + (s.handoff ? hoLine(s.handoff, s.key, each) : "") +
     (s.notes || []).map(n => noteLine(n, s.key, each)).join("") + "</div>" + ctxPanel(s.key) +
-    '<div class="hfoot">' + btn(more, "toggleSession('" + k + "')", "ghost sm") +
+    '<div class="hfoot">' + (s.count || s.goal ? btn(more, "toggleSession('" + k + "')", "ghost sm") : "") +
     (hit ? hitBtn(s.key, hit, s.title, "ghost sm", "定位命中") : "") +
     btn("任务详情", "goTaskDetail(" + key + ")", "sec sm") +
     btn(ico("chat", 14) + "查看对话历史", "openHist(" + key + ",null,clips[" + clip(s.title) + "])", "sec sm", "",
@@ -4956,7 +4956,7 @@ function renderHistory() {
   document.getElementById("hsum").innerHTML = (hq
     ? '<span class="mono hit">找到 ' + (all ? num(hOutHits) + " 个产出物、" : "") + num(hTotal) + " 个会话</span>"
     : '<span class="mono">共 ' + num(hAllSessions) + " 个会话 · " + num(hAll) + " 句 · 最早到 " + esc(hSince) + "</span>") +
-    '<span class="note">' + ico("info", 13) + (all ? "同时搜你说过的话、会话标签、产出物和任务记录"
+    '<span class="note">' + ico("info", 13) + (all ? "同时搜会话标题、你说过的话、会话标签、产出物和任务记录"
       : "搜索你说过的话和会话标签") + "</span>";
   const list = document.getElementById("hlist");
   const cross = all && hq && hOuts.length ? xblock("AI 给的产出物", "产出物", hOutHits, "goOutputs(sq)", hOuts.map(o => orow(o, hq)).join("")) : "";
