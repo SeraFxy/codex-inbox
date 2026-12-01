@@ -249,6 +249,7 @@ kbd.k.lg { min-width: 22px; height: 22px; padding: 0 6px; border-radius: 6px; fo
 }
 
 .tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px; padding: 3px; border-radius: 12px; background: var(--bk-sunken); }
+.tabs.scoped { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .tab {
   display: flex; align-items: center; justify-content: center; gap: 6px; min-width: 0; height: 34px; padding: 0 6px;
   border: 0; border-radius: 9px; background: transparent; color: var(--bk-ink-2); font-size: 13px; font-weight: 500;
@@ -1074,8 +1075,9 @@ mark { background: var(--bk-lime-mark); color: #1B2026; border-radius: 3px; box-
 <div class="toast" id="toast" role="status" hidden></div>
 <script>
 const TOKEN = "__LEDGER_TOKEN__", BUILD = "__LEDGER_BUILD__";
-// 队列的四个视图（外加「已完成」），groups 是服务端 GROUPS 的 id
+// 队列视图，groups 是服务端 GROUPS 的 id
 const VIEWS = {
+  all: { label: "全部会话", groups: [], hint: "", emptyTitle: "这个分类没有会话", emptyText: "" },
   you: { label: "轮到你", groups: ["need", "confirm"], hint: "球在你这边，有新动静的在前。",
          emptyTitle: "没有要你拍板的事", emptyText: "AI 们在安静干活，有新情况会自己跳到这里。" },
   ai: { label: "AI 在做", groups: ["ai"], hint: "正在跑，需要你时会自己挪过去。",
@@ -1088,6 +1090,7 @@ const VIEWS = {
             emptyTitle: "最近没有完成的", emptyText: "点了「完成」的会话会在这里留 30 天，也在左栏最下面的「归档」里。" }
 };
 const TABS = ["you", "ai", "wait", "inbox"];
+const SCOPE_TABS = ["all", ...TABS, "hidden"];
 const ORDER = { stuck: 0, alarm: 1, wait: 2, review: 3, run: 4, timer: 5, peer: 6, inbox: 7, done: 8 };
 const REASON = { stuck: "可能卡住", alarm: "到点了", wait: "等你回话", review: "待你确认完成", run: "在跑",
                  timer: "等时间点", peer: "等同事", inbox: "待整理", done: "已完成 / 不再跟踪" };
@@ -1112,14 +1115,12 @@ const FAV_RED = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><re
   '<rect x="8.9" y="10.4" width="4.2" height="8.8" rx="2.1" fill="#fff"/><rect x="18.9" y="10.4" width="4.2" height="8.8" rx="2.1" fill="#fff"/></svg>';
 
 let state = null, failed = false, busy = false;
-let view = store("ledger.view") || "you";
-if (!TABS.includes(view) && view !== "hidden") view = "you";   // 以前有个「收藏」视图，存着它的回到「轮到你」
-if (!VIEWS[view]) view = "you";
 let selKey = null, selIdx = 0, menu = null, drag = null, iconRed = null;
 let historicTask = null;  // 当前打开的历史详情，独立于近期队列
 let hopNow = new Set();
 // 左栏筛选：all 全部 / p 一个项目 / t 一个主题 / n 一个项目里没归主题的
 let scope = store("ledger.scope") || { t: "all" };
+let view = readView();
 let railOpen = store("ledger.rail") !== false;
 let railWidth = Number(store("ledger.rail.width")) || 232, railResize = null;
 const railSizer = document.getElementById("rail-sizer");
@@ -1319,7 +1320,16 @@ function alsoOf(it) {
 }
 
 // ---------------- 数据
+function readView() {
+  const scoped = scope.t !== "all", v = store(scoped ? "ledger.scope.view" : "ledger.view");
+  return SCOPE_TABS.includes(v) && (scoped || v !== "all") ? v : scoped ? "all" : "you";
+}
+function saveView(v) {
+  view = v;
+  store(scope.t === "all" ? "ledger.view" : "ledger.scope.view", v);
+}
 function allItems(s) { return s ? s.groups.reduce((a, g) => a.concat(g.items), []).concat(s.hidden) : []; }
+function classifiedHistory() { return state?.classifiedHistory || []; }
 function findBoardItem(key) { return key ? allItems(state).find(it => it.key === key) || null : null; }
 function findItem(key) { return findBoardItem(key) || (key && historicTask?.key === key ? historicTask.item : null); }
 const TOOLS = { claude: "CC", codex: "Codex" };
@@ -1336,17 +1346,20 @@ function autoChip(x) {
   return '<span class="chip sm tool' + (a.paused ? " off" : "") + '" title="Codex 定时任务「' + esc(a.name) + "」，" + esc(a.paused ? "已暂停" : (a.when || "定时") + " 跑") + '">定时</span>';
 }
 function srcOk(it) { return src === "all" || it.tool === src; }   // 页头的来源筛选，全局生效
-function viewItems(v, all) {
-  // all = 不管左栏选了什么，整个标签页的会话（来源筛选照样生效）
+function itemView(it) { return it.group === "hidden" ? "hidden" : TABS.find(v => VIEWS[v].groups.includes(it.group)); }
+function viewItems(v, ignoreScope) {
+  // ignoreScope = 不管左栏选了什么，整个标签页的会话（来源筛选照样生效）
   if (!state) return [];
+  if (v === "all") return SCOPE_TABS.slice(1).flatMap(id => viewItems(id, ignoreScope))
+    .concat(classifiedHistory().filter(it => srcOk(it) && (ignoreScope || inScope(it))));
   // 已完成：左栏选「全部」时（从「归档」里的「已完成的会话」进来）列所有完成的，含归档的项目和主题
-  if (v === "hidden") return state.hidden.filter(it => srcOk(it) && (all || scope.t === "all" || inScope(it)));
+  if (v === "hidden") return state.hidden.filter(it => srcOk(it) && (ignoreScope || scope.t === "all" || inScope(it)));
   const out = state.groups.filter(g => VIEWS[v].groups.includes(g.id)).reduce((a, g) => a.concat(g.items), []).filter(srcOk);
   // 置顶的在最上面，其余按更新时间，新的在前；「在等」按理由、到点时间排（等着的会话不会更新）
   let list = v === "wait" ? out.map((it, i) => [it, i]).sort((a, b) => ORDER[faceOf(a[0])] - ORDER[faceOf(b[0])] || a[1] - b[1]).map(x => x[0])
     : out.slice().sort((a, b) => b.last - a.last);
   list = list.filter(pinned).concat(list.filter(it => !pinned(it)));
-  return all ? list : list.filter(it => inScope(it));
+  return ignoreScope ? list : list.filter(it => inScope(it));
 }
 // ---------------- 项目与主题
 function railProject(it) { return it.topic ? it.topic.project : it.projectKey; }   // 归到别的项目的主题时，跟着主题走
@@ -1364,7 +1377,7 @@ let plState = null, plMap = {};
 function plabel(p) {
   if (plState !== state) {
     plState = state; plMap = {};
-    allItems(state).forEach(it => { plMap[it.projectKey] = it.project; });
+    allItems(state).concat(classifiedHistory()).forEach(it => { plMap[it.projectKey] = it.project; });
     (state.topics || []).forEach(t => { plMap[t.project] = t.projectLabel; });
   }
   return plMap[p] || p;
@@ -1378,11 +1391,14 @@ function scopeName(sc) {
 }
 const GENERIC = new Set(["桌面", "主目录", "其他"]);
 function railData() {
-  // 左栏要列的项目：有会话在跟的，或建过主题的。每格算一共几条（灰）和其中轮到你的几条（红）
+  // 项目和主题的计数与「全部会话」一致，首页的「全部」仍只计跟进中的会话。
   const active = state.groups.reduce((a, g) => a.concat(g.items), []).filter(srcOk), you = new Set(viewItems("you", true).map(it => it.key));
-  const cnt = sc => { const xs = active.filter(it => inScope(it, sc)); return { n: xs.length, hot: xs.filter(it => you.has(it.key)).length }; };
-  // 归档的项目都列出来，哪怕里面的会话都完成了：点进去看「已完成」里的历史
-  const keys = [...new Set(active.map(railProject).concat((state.topics || []).map(t => t.project), Object.keys(state.archived || {})))];
+  const sessions = active.concat(state.hidden.filter(srcOk), classifiedHistory().filter(srcOk));
+  const cnt = sc => {
+    const xs = (sc.t === "all" ? active : sessions).filter(it => inScope(it, sc));
+    return { n: xs.length, hot: xs.filter(it => you.has(it.key)).length };
+  };
+  const keys = [...new Set(sessions.map(railProject).concat((state.topics || []).map(t => t.project), Object.keys(state.archived || {})))];
   // 拖过顺序的按你排的来，没排过的新项目接在后面
   const rank = new Map(((state.order || {}).rail || []).map((k, i) => [k, i])), at = p => rank.has(p.key) ? rank.get(p.key) : Infinity;
   return {
@@ -1397,11 +1413,16 @@ function railData() {
 function fixScope(d) {
   // 选中的主题被删了、项目里没会话了，就回到「全部」
   const ok = scope.t === "t" ? !!topicById(scope.id) : scope.t === "p" || scope.t === "n" ? d.projects.some(p => p.key === scope.p) : scope.t === "all";
-  if (!ok) { scope = { t: "all" }; store("ledger.scope", scope); }
+  if (!ok) {
+    scope = { t: "all" }; store("ledger.scope", scope);
+    view = readView();
+    fillView();
+  }
 }
 function fillView() {
   // 换了左栏范围或刚打开看板时，当前标签页是空的就跳到第一个有会话的，免得看到空的以为选错了
   if (viewItems(view).length) return;
+  if (scope.t !== "all") { view = "all"; return; }
   const v = TABS.find(id => viewItems(id).length) || (viewItems("hidden").length && "hidden");   // 都空着就看已完成的
   if (v) view = v;
 }
@@ -1684,7 +1705,7 @@ function render() {
   if (hist) paintContentMarks(histBody);
 }
 function setView(v) {
-  view = v; store("ledger.view", v);
+  saveView(v);
   selKey = null; selIdx = 0; closeMenu();
   render();
   document.getElementById("queue").scrollTop = 0;
@@ -2232,7 +2253,7 @@ const SESS_PAGES = {
 };
 function isPane(t) { return t === "favoriteOutputs" || !!SESS_PAGES[t]; }
 function sessRef(key) {
-  return state ? [state.labeled, state.favs, state.autos].flatMap(x => x || []).find(x => x.key === key) || null : null;
+  return state ? [state.labeled, state.favs, state.autos, state.classifiedHistory].flatMap(x => x || []).find(x => x.key === key) || null : null;
 }
 function sessPlace(x) {
   return x.topic ? { key: x.topic.project, label: plabel(x.topic.project), topic: x.topic.name }
@@ -2447,7 +2468,7 @@ function locate(key) {
     scope = it.topic && archivedT(it.topic.id) ? { t: "t", id: it.topic.id } : archivedP(railProject(it)) ? { t: "p", p: railProject(it) } : { t: "all" };
     store("ledger.scope", scope);
   }
-  view = it.group === "hidden" ? "hidden" : TABS.find(v => VIEWS[v].groups.includes(it.group)) || view; store("ledger.view", view);
+  if (scope.t === "all" || view !== "all") saveView(itemView(it) || readView());
   pick(key);
   const r = document.getElementById("row-" + domId(key));
   if (r) r.scrollIntoView({ block: "nearest" });
@@ -2458,6 +2479,7 @@ function goTaskDetail(key) {
   const target = { key, from: tab, top: window.scrollY, previous: selKey, item: null, error: "" };
   historicTask = target;
   selKey = key;
+  closeMenu();
   setTab("board");
   if (state) renderQueue();
   renderDetail();
@@ -2498,7 +2520,7 @@ function goDone() {
   // 左栏「归档」里的「已完成的会话」：所有项目完成、不再跟踪的会话
   if (tab !== "board") setTab("board");
   scope = { t: "all" }; store("ledger.scope", scope);
-  view = "hidden"; store("ledger.view", view);
+  saveView("hidden");
   selKey = null; selIdx = 0; closeMenu();
   render();
   document.getElementById("queue").scrollTop = 0;
@@ -2513,8 +2535,11 @@ function setScope(el, e) {
   }
   const wasDone = doneAll();
   scope = sc; store("ledger.scope", scope);
-  // 换了项目或主题：里面有轮到你的事就先看「轮到你」；从「已完成的会话」点「全部」也回到标签页
-  if (viewItems("you").length || wasDone && sc.t === "all") { view = "you"; store("ledger.view", view); }
+  if (sc.t !== "all") saveView("all");
+  else {
+    view = readView();
+    if (wasDone || view === "hidden" || viewItems("you").length) saveView("you");
+  }
   const p = scope.t === "t" ? (topicById(scope.id) || {}).project : scope.p;
   if (p && railFold.delete(p)) store("ledger.fold", [...railFold]);
   if (((p && archivedP(p)) || (scope.t === "t" && archivedT(scope.id))) && !archOpen) { archOpen = true; store("ledger.arch", true); }
@@ -2717,7 +2742,7 @@ async function saveNewTopic() {
     if (!res.ok) return;
     await load();
     const t = (state.topics || []).find(x => x.project === project && x.name.toLowerCase() === name.toLowerCase());
-    if (t) { scope = { t: "t", id: t.id }; store("ledger.scope", scope); railFold.delete(project); render(); }
+    if (t) { scope = { t: "t", id: t.id }; store("ledger.scope", scope); saveView("all"); railFold.delete(project); render(); }
   } catch (e) { toast("操作失败：本机服务没响应"); }
 }
 function renameTopic(id) {
@@ -2766,17 +2791,23 @@ async function deleteTopic(id) {
   load();
 }
 function renderQueue() {
-  const items = viewItems(view), v = VIEWS[view];
-  document.getElementById("tabs").innerHTML = TABS.map(id => {
-    const c = viewItems(id).length, on = id === view;
+  const items = viewItems(view), v = VIEWS[view], scoped = scope.t !== "all";
+  const tabs = document.getElementById("tabs");
+  tabs.classList.toggle("scoped", scoped);
+  tabs.innerHTML = (scoped ? SCOPE_TABS : TABS).map(id => {
+    const on = id === view, c = on ? items.length : viewItems(id).length;
     return '<button type="button" role="tab" class="tab" aria-selected="' + on + '" onclick="setView(\'' + id + '\')"><span>' + VIEWS[id].label + "</span>" +
-      (id === "you" && c ? '<span class="count hot">' + c + "</span>" : '<span class="n">' + c + "</span>") + "</button>";
+      (id === "you" && c ? '<span class="count hot">' : '<span class="n">') + num(c) + "</span></button>";
   }).join("");
   document.getElementById("qhint").innerHTML = view === "hidden" ? "最近 " + doneDays() + " 天完成或不再跟踪的" + (scope.t === "all" ? "，所有项目的都在这里" : "") + "。你再和它说话，它会自己回到看板。"
     : esc(v.hint);
 
-  if (historicTask && historicTask.key !== selKey) historicTask = null;
-  if (!historicTask && !items.some(it => it.key === selKey)) { const it = items[Math.min(selIdx, items.length - 1)]; selKey = it ? it.key : null; }
+  const selected = items.find(it => it.key === selKey);
+  if (historicTask && (historicTask.key !== selKey || historicTask.from === "board" && !selected?.historical)) historicTask = null;
+  if (!historicTask && !selected) {
+    const it = items[Math.min(selIdx, items.length - 1)];
+    selKey = it && !it.historical ? it.key : null;
+  }
   selIdx = Math.max(0, items.findIndex(it => it.key === selKey));
 
   let html = "";
@@ -2787,11 +2818,16 @@ function renderQueue() {
   const qgroup = (label, xs) => '<div class="qgroup">' + (label ? '<span class="qlabel">' + label + " · " + xs.length + "</span>" : "") + xs.map(it => row(it, i++)).join("") + "</div>";
   const top = items.filter(pinned), rest = items.filter(it => !pinned(it));
   if (top.length) html += qgroup("置顶", top);
-  if (view === "wait" || view === "hidden") {
-    // 在等、已完成：按理由分组
+  if (view === "all" || view === "wait" || view === "hidden") {
     const groups = [];
-    rest.forEach(it => { const f = faceOf(it), g = groups[groups.length - 1]; if (g && g.f === f) g.items.push(it); else groups.push({ f, items: [it] }); });
-    html += groups.map(g => qgroup(REASON[g.f], g.items)).join("");
+    for (const it of rest) {
+      const label = view === "all" && it.historical ? "历史会话"
+        : view === "all" && it.group !== "hidden" ? VIEWS[itemView(it)].label : REASON[faceOf(it)];
+      const g = groups[groups.length - 1];
+      if (g && g.label === label) g.items.push(it);
+      else groups.push({ label, items: [it] });
+    }
+    html += groups.map(g => qgroup(g.label, g.items)).join("");
   } else if (rest.length) html += qgroup(top.length ? "其余按更新时间" : "", rest);
 
   const all = scope.t === "all";
@@ -2801,33 +2837,36 @@ function renderQueue() {
         (src === "all" ? "" : "只看 " + TOOLS[src] + " 的会话，另一个工具的没列出来。")) + "</span></span></div>";
   document.getElementById("qlist").innerHTML = html;
   const nHidden = viewItems("hidden").length;
-  document.getElementById("qfoot").innerHTML = view === "hidden" ? btn("返回「轮到你」", "setView('you')", "ghost xs")
+  document.getElementById("qfoot").innerHTML = scoped ? "" : view === "hidden" ? btn("返回「轮到你」", "setView('you')", "ghost xs")
     : nHidden ? btn("已完成 / 不再跟踪 · " + nHidden, "setView('hidden')", "ghost xs") : "";
 }
 function row(it, i) {
-  const f = faceOf(it), on = it.key === selKey, k = esc(it.key), hidden = it.group === "hidden";
+  const f = faceOf(it), on = it.key === selKey, k = esc(it.key), hidden = it.group === "hidden", historical = it.historical;
   const ra = (icon, onclick, title, attrs) => '<button type="button" class="ra" title="' + title + '" aria-label="' + title + '"' + (attrs || "") +
     ' onclick="event.stopPropagation();' + onclick + '">' + icon + "</button>";
-  const acts = ra(ico("open", 15), "openSession('" + k + "',this)", openSessionLabel(it.key) + "（O）") + (hidden
+  const acts = ra(ico("open", 15), "openSession('" + k + "',this)", openSessionLabel(it.key) + "（O）") + (historical ? "" : hidden
     ? ra(ico("undo", 15), "act('" + k + "','restore')", "恢复跟踪")
     : ra(ico("check", 15, 2.2), "act('" + k + "','done')", (f === "review" ? "确认完成" : "完成") + "（E）") +
       ra(ico("more", 15), "openMenu(this,'" + k + "',true)", f === "run" ? "更多" : "推迟和更多（S）", ' aria-haspopup="menu" aria-expanded="false"'));
   return '<div class="row" role="button" tabindex="0" id="row-' + domId(it.key) + '" data-key="' + k + '" aria-current="' + on + '"' +
-    (hidden ? "" : ' draggable="true"') + ' onclick="pick(\'' + k + '\')">' +
+    (hidden || historical ? "" : ' draggable="true"') + ' onclick="pick(\'' + k + '\')">' +
     '<span class="fc' + (hopNow.has(it.key) ? " bk-hop" : "") + '">' + face(f, 24, i) + "</span>" +
     '<span class="t" title="' + esc(it.title) + '">' + esc(it.title) + "</span>" +
-    '<span class="w' + (f === "stuck" || f === "alarm" || f === "wait" ? " hot" : "") + '">' + esc(rowTime(it)) + "</span>" +
+    '<span class="w' + (f === "stuck" || f === "alarm" || f === "wait" ? " hot" : "") + '">' + esc(it.last || !historical ? rowTime(it) : "—") + "</span>" +
     '<span class="s">' + toolChip(it) + '<span class="chip sm">' + esc(chipText(it)) + "</span>" +
     (oldAsksOf(it).length ? '<span class="chip sm ask" title="它之前问过、你还没答的事，详情里能接着选">' + oldAsksOf(it).length + " 件没答</span>" : "") +
     (ctxHot(it) ? '<span class="chip sm" title="上下文快满了：这件做完换个新会话，省 token">上下文 ' + ctxOf(it) + "%</span>" : "") +
-    "<span>" + esc(shortOf(it)) + "</span></span>" +
+    (historical ? "" : "<span>" + esc(shortOf(it)) + "</span>") + "</span>" +
     '<span class="racts">' + acts + ra(ico("chat", 15), "openHist('" + k + "')", "查看对话历史", ' data-hist-open aria-haspopup="dialog"') + "</span></div>";
 }
 function pick(key) {
   if (selecting()) return;
-  historicTask = null;
-  selKey = key; closeMenu();
-  render();
+  if (classifiedHistory().some(it => it.key === key)) goTaskDetail(key);
+  else {
+    historicTask = null;
+    selKey = key; closeMenu();
+    render();
+  }
   const r = document.getElementById("row-" + domId(key));
   if (r) r.focus({ preventScroll: true });
   const d = document.getElementById("detail");
@@ -2837,8 +2876,8 @@ function move(step) {
   const items = viewItems(view);
   if (!items.length) return;
   const i = Math.min(items.length - 1, Math.max(0, items.findIndex(it => it.key === selKey) + step));
-  selKey = items[i].key; closeMenu();
-  render();
+  if (items[i].historical) goTaskDetail(items[i].key);
+  else { selKey = items[i].key; closeMenu(); render(); }
   const r = document.getElementById("row-" + domId(selKey));
   if (r) r.scrollIntoView({ block: "nearest" });
   document.getElementById("detail").scrollTop = 0;
@@ -2947,7 +2986,7 @@ function renderDetail() {
   const old = historicTask?.key === selKey ? historicTask : null;
   const it = old ? old.item : findItem(selKey);
   const bar = old ? '<div class="historic-task-bar"><span>历史会话</span>' +
-    btn(SESS_PAGES[old.from] ? "‹ 返回「" + SESS_PAGES[old.from].title + "」" : "‹ 返回搜索结果", "backFromHistoricTask()", "ghost sm") + "</div>" : "";
+    (old.from === "board" ? "" : btn(SESS_PAGES[old.from] ? "‹ 返回「" + SESS_PAGES[old.from].title + "」" : "‹ 返回搜索结果", "backFromHistoricTask()", "ghost sm")) + "</div>" : "";
   if (!it) {
     if (old) {
       el.innerHTML = '<div class="detail-in">' + bar + '<div class="dempty"><b>' + esc(old.error || "正在读取任务详情…") +

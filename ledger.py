@@ -4118,6 +4118,10 @@ def saved_session_topic(conn, key):
     return dict(row) if row else None
 
 
+def topic_brief(topic):
+    return {k: topic[k] for k in ("id", "name", "project")} if topic and not topic.get("deleted") else None
+
+
 def board_out_favs(conn, now, items=()):
     """按收藏顺序列出产出物。分类沿用最近来源或手动分类，标签来自提供过它的所有会话。"""
     out = []
@@ -4322,9 +4326,27 @@ def history_task_detail(conn, cfg, key, now=None):
     pinned = conn.execute("SELECT 1 FROM session_topics WHERE session_key=?", (key,)).fetchone() is not None
     topic = saved_session_topic(conn, key) if pinned else topic_by_tag(
         conn, load_topics(conn), item["projectKey"], st.get("hashtags") or [], now, create=False)
-    item.update(historical=True, labels=session_labels(conn, key), topicPinned=pinned,
-                topic={k: topic[k] for k in ("id", "name", "project")} if topic and not topic.get("deleted") else None)
+    item.update(historical=True, labels=session_labels(conn, key), topicPinned=pinned, topic=topic_brief(topic))
     return item
+
+
+def board_classified_history(conn, keys, pinned, topics, now):
+    """手动归类的会话离开近期队列后，仍能从项目和主题索引找到。"""
+    by_id = {t["id"]: t for t in topics}
+    history = []
+    for key, brief in session_briefs(conn, sorted(keys), now).items():
+        row = conn.execute("SELECT last_activity, data FROM sessions WHERE key=?", (key,)).fetchone()
+        last = row["last_activity"] if row else conn.execute(
+            "SELECT MAX(ts) FROM prompts WHERE session_key=?", (key,)).fetchone()[0]
+        if last is None:
+            continue
+        if key in pinned:
+            topic = by_id.get(pinned[key])
+        else:
+            tags = json.loads(row["data"]).get("hashtags") if row else None
+            topic = topic_by_tag(conn, topics, brief["projectKey"], tags, now, create=False) if tags else None
+        history.append(dict(brief, last=last, topic=topic_brief(topic), historical=True))
+    return sorted(history, key=lambda it: -it["last"])
 
 
 def build_board(conn, cfg, now=None):
@@ -4370,7 +4392,7 @@ def build_board(conn, cfg, now=None):
             t = by_id.get(pinned[it["key"]])
         else:
             t = topic_by_tag(conn, topics, it["projectKey"], tags, now) if tags else None
-        it["topic"] = {"id": t["id"], "name": t["name"], "project": t["project"]} if t and not t["deleted"] else None
+        it["topic"] = topic_brief(t)
         it["topicPinned"] = it["key"] in pinned
         it["labels"] = session_labels(conn, it["key"])
     if len(topics) > known:
@@ -4408,6 +4430,7 @@ def build_board(conn, cfg, now=None):
         meta_set(conn, "pins", json.dumps(pins, ensure_ascii=False))
         conn.commit()
     last_scan = float(meta_get(conn, "last_scan", 0) or 0)
+    older = (pinned.keys() | ctx["moved"].keys()) - active - {it["key"] for it in hidden}
     return {
         "build": board_build(), "now": now, "nowText": "%d月%d日 周%s %s" % (clock(now).month, clock(now).day, WEEK[clock(now).weekday()], clock(now).strftime("%H:%M")),
         "lastScan": last_scan, "lastScanText": fmt_time(last_scan, now) if last_scan else "从未",
@@ -4415,6 +4438,7 @@ def build_board(conn, cfg, now=None):
         "staleHours": cfg["stale_hours"], "interruptedMin": cfg["interrupted_min"], "ctxWarn": CTX_WARN_PCT, "windowDays": cfg["window_days"], "doneDays": max(cfg["window_days"], DONE_KEEP_DAYS),
         "scanMs": int(meta_get(conn, "last_scan_ms", 0) or 0), "scanIntervalMin": cfg["scan_interval_min"],
         "groups": groups, "hidden": hidden, "order": load_order(conn), "pins": pins, "archived": archived, "archivedTopics": archived_topics, "favs": board_favs(conn, items + hidden, now), "outFavs": board_out_favs(conn, now, items + hidden), "autos": board_autos(conn, items + hidden, now), "labeled": board_labeled(conn, items + hidden, now), "digestTime": cfg["digest_time"], "tzText": tz_text(cfg), "home": HOME, "projectDirs": USER_DIRS,
+        "classifiedHistory": board_classified_history(conn, older, pinned, topics, now),
         "outputLabels": output_labels(conn),
         "topics": [{"id": t["id"], "name": t["name"], "project": t["project"], "projectLabel": tag_of(ctx["tags"], t["project"])[0]}
                    for t in topics if not t["deleted"]],
