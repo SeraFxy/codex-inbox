@@ -5054,7 +5054,7 @@ function renderHistory() {
   allItems(state).forEach(it => { faces[it.key] = faceOf(it); });
   let html = cross ? cross + '<div class="dayh"><b>对得上的会话</b><span>' + num(hTotal) + " 个会话</span></div>" : "", day = null;
   hSessions.forEach((s, i) => {
-    const ts = s.lastTs || (s.preview[0] && s.preview[0].ts) || 0;
+    const ts = s.lastTs || s.preview?.[0]?.ts || 0;
     const dn = ts ? dayNo(ts) : null;
     if (i === 0 || dn !== day) { html += (i ? "</section>" : "") + '<section class="day">' + (ts ? dayHead(ts) : ""); day = dn; }
     html += scard(s, i, faces);
