@@ -93,6 +93,7 @@ DEFAULTS = {
     "web_page_titles": True,   # 后台读取正在查看的公开网页标题，不带登录凭证；手动改名始终优先
     "gitlab_mr_state": True,   # AI 给的 GitLab MR 用 glab 以你的身份查标题和合并了没有；false 就不查
     "link_names": {},          # 产出物里按域名后缀认的名字，如 {"apps.example.com": "公司应用商店"}；不配就显示域名
+    "chatgpt_search_links": [], # 已核对的 ChatGPT 对话网址索引，只在「全部」的链接搜索里显示
 }
 
 HEAD_BYTES = 512 * 1024
@@ -2698,7 +2699,35 @@ def matching_session_titles(conn, terms, tool):
     return out
 
 
-def search_sessions(conn, q, limit=50, offset=0, tool="", cross=True, handoff=False):
+def matching_chatgpt_links(sources, words):
+    """按已登记的网址查到 ChatGPT 原对话入口。"""
+    if not isinstance(sources, (list, tuple)) or len(words) != 1 or not URL_WORD_RE.match(words[0]):
+        return {}
+    wanted = words[0].casefold()
+    chat_prefix = "https://chatgpt.com/c/"
+    found = {}
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        url, chat, title = (source.get(field) for field in ("url", "chat", "title"))
+        if not all(isinstance(value, str) and value.strip() for value in (url, chat, title)):
+            continue
+        chat = chat.strip().rstrip("/")
+        sid = chat.removeprefix(chat_prefix)
+        if not chat.startswith(chat_prefix) or not UUID_RE.fullmatch(sid):
+            continue
+        try:
+            registered = search_words(url)
+        except ValueError:
+            continue
+        if len(registered) == 1 and registered[0].casefold() == wanted:
+            key = "chatgpt:" + sid
+            found[key] = {"key": key, "tool": "chatgpt", "title": title.strip(), "chatUrl": chat,
+                          "matchedUrl": url.strip(), "lastTs": parse_iso(source.get("at")) or 0}
+    return found
+
+
+def search_sessions(conn, q, limit=50, offset=0, tool="", cross=True, handoff=False, chatgpt_search_links=()):
     """按会话汇总：有命中的会话按最近一次命中排序，每个会话带最多 3 条命中预览。tool = claude / codex 时只看这个工具的。
     cross：搜第一页时顺带搜产出物，带回总数和前 3 个，页面上两边一起列（不用先想清楚是你说的还是 AI 给的）。
     handoff：「全部」也搜当前会话标题、AI 回复、压缩摘要、AI 问你的 ❓、替你定的 🧭、📌 状态和目标。标题匹配优先。
@@ -2729,6 +2758,7 @@ def search_sessions(conn, q, limit=50, offset=0, tool="", cross=True, handoff=Fa
     prompt_total = conn.execute("SELECT COUNT(*) FROM (" + grouped + ")", gargs).fetchone()[0]
     words = terms if handoff else []
     target = link_target(q) if words else None
+    chatgpt_hits = matching_chatgpt_links(chatgpt_search_links, words) if not by_tool[1] else {}
     hwhere = " AND ".join(["text LIKE ? ESCAPE '\\'"] * len(words))
     gwhere = " AND ".join(["(COALESCE(goal, '') || ' ' || COALESCE(criteria, '')) LIKE ? ESCAPE '\\'"] * len(words))
     hargs = [_like(w) for w in words]
@@ -2754,12 +2784,19 @@ def search_sessions(conn, q, limit=50, offset=0, tool="", cross=True, handoff=Fa
                          "FROM title_hits t LEFT JOIN sessions s ON s.key=t.session_key")
             gargs.insert(0, json.dumps({key: ts for key, (_, ts) in title_hits.items()}))
             order = "session_key IN (SELECT session_key FROM title_hits) DESC, " + order
+        if chatgpt_hits:
+            parts.append("SELECT key, 0, value FROM json_each(?)")
+            gargs.append(json.dumps({key: hit["lastTs"] for key, hit in chatgpt_hits.items()}))
+            order = "session_key GLOB 'chatgpt:*' DESC, " + order
         grouped = "SELECT session_key, SUM(hits) AS hits, MAX(last_ts) AS last_ts FROM (" + " UNION ALL ".join(parts) + ") GROUP BY session_key"
     total = conn.execute(cte + "SELECT COUNT(*) FROM (" + grouped + ")", gargs).fetchone()[0] if words else prompt_total
     rows = conn.execute(cte + grouped + " ORDER BY " + order + " LIMIT ? OFFSET ?", gargs + [limit, offset]).fetchall()
     out = []
     for r in rows:
         key = r["session_key"]
+        if key in chatgpt_hits:
+            out.append(chatgpt_hits[key])
+            continue
         title_hit = title_hits.get(key)
         ex = session_extras(conn, key)
         label_hit = any(word and word in label.casefold() for word in labels for label in ex["labels"])
@@ -5382,7 +5419,7 @@ class Handler(BaseHTTPRequestHandler):
             indexing = all_search and bool(words.strip()) and not APP.replies_ready.is_set()
             with APP.lock:
                 res = search_sessions(APP.conn, words, 50, int((q.get("offset") or ["0"])[0]), (q.get("tool") or [""])[0],
-                                      handoff=all_search)
+                                      handoff=all_search, chatgpt_search_links=APP.cfg.get("chatgpt_search_links", []))
             res["replyIndexing"] = indexing
             return self._send(200, json.dumps(res, ensure_ascii=False))
         if u.path == "/api/output-sessions":

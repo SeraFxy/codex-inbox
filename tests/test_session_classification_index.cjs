@@ -64,7 +64,7 @@ test('a topic opens all its sessions together, even from the completed view', ()
   assert.equal(run('view'), 'all');
   assert.deepEqual([...nodes.qlist.innerHTML.matchAll(/\[(.*?)\]/g)].map(match => match[1]),
     ['claude:active', 'claude:done', 'claude:older']);
-  assert.match(nodes.tabs.innerHTML, /aria-selected="true"[^>]*><span>全部会话<\/span><span class="n">3<\/span>/);
+  assert.match(nodes.tabs.innerHTML, /aria-selected="true"[^>]*><span>全部<\/span><span class="n">3<\/span>/);
   assert.equal(run('railData().projects.find(p => p.key === "Library").topics[0].c.n'), 3);
   assert.equal(run('railData().all.n'), 2);
   run('setView("hidden")');
@@ -84,7 +84,7 @@ test('a completed-only project stays in the index and global archive keeps its s
   assert.equal(run('doneAll()'), true);
   assert.match(nodes.qlist.innerHTML, /\[claude:archive\]/);
   assert.doesNotMatch(nodes.qlist.innerHTML, /claude:older/);
-  assert.doesNotMatch(nodes.tabs.innerHTML, /全部会话/);
+  assert.doesNotMatch(nodes.tabs.innerHTML, /<span>全部<\/span>/);
   select({ t: 'all' });
   assert.equal(run('view'), 'you');
 });

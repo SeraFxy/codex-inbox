@@ -96,6 +96,7 @@ git clone https://github.com/SeraFxy/codex-inbox.git ~/codex-inbox
 | `web_page_titles` | `true` | 后台读取正在显示的公开 HTML 网页标题并缓存；不带登录凭证。取不到时保留原说明，每条产出物都可点「改名」保存名称，也可恢复自动标题。手动名称优先，在会话详情、产出物页、收藏中共用 |
 | `gitlab_mr_state` | `true` | AI 给的 GitLab MR 用 glab 以你的身份查标题和合并了没有；`false` 就不查 |
 | `link_names` | `{}` | 产出物里按域名后缀认的名字，比如公司内部应用商店发布的页面：`{"apps.example.com": "公司应用商店"}`，这个域名和它的子域名都显示这个名字，搜这个名字也能搜到。改完重启服务生效 |
+| `chatgpt_search_links` | `[]` | 给「全部」搜索登记 ChatGPT 对话里的网址。每条填网址 `url`、原对话地址 `chat`（`https://chatgpt.com/c/<会话 ID>`）和标题 `title`，也可填 ISO 格式的时间 `at`。搜索结果可打开原对话。 |
 
 ## 常用命令
 

@@ -249,7 +249,7 @@ kbd.k.lg { min-width: 22px; height: 22px; padding: 0 6px; border-radius: 6px; fo
 }
 
 .tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px; padding: 3px; border-radius: 12px; background: var(--bk-sunken); }
-.tabs.scoped { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.tabs.scoped { display: flex; overflow-x: auto; scrollbar-width: thin; }
 .tab {
   display: flex; align-items: center; justify-content: center; gap: 6px; min-width: 0; height: 34px; padding: 0 6px;
   border: 0; border-radius: 9px; background: transparent; color: var(--bk-ink-2); font-size: 13px; font-weight: 500;
@@ -258,6 +258,8 @@ kbd.k.lg { min-width: 22px; height: 22px; padding: 0 6px; border-radius: 6px; fo
 .tab:hover { color: var(--bk-ink-1); }
 .tab[aria-selected="true"] { background: var(--bk-surface); color: var(--bk-ink-1); font-weight: 600; box-shadow: var(--bk-on); }
 .tab .n { font: 500 12px/1 var(--bk-mono); color: var(--bk-ink-3); }
+.tabs.scoped .tab { flex: 1 0 auto; gap: 4px; height: 32px; padding: 0 4px; font-size: 12px; }
+@media (max-width: 640px) { .tabs.scoped .tab { height: 40px; } }
 .qbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 12px; min-height: 28px; margin-top: -4px; padding-left: 8px; }
 .qhint { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; font-size: 13px; line-height: 20px; color: var(--bk-ink-3); }
 .qsync { display: inline-flex; align-items: center; gap: 2px; }
@@ -1077,7 +1079,7 @@ mark { background: var(--bk-lime-mark); color: #1B2026; border-radius: 3px; box-
 const TOKEN = "__LEDGER_TOKEN__", BUILD = "__LEDGER_BUILD__";
 // 队列视图，groups 是服务端 GROUPS 的 id
 const VIEWS = {
-  all: { label: "全部会话", groups: [], hint: "", emptyTitle: "这个分类没有会话", emptyText: "" },
+  all: { label: "全部", groups: [], hint: "", emptyTitle: "这个分类没有会话", emptyText: "" },
   you: { label: "轮到你", groups: ["need", "confirm"], hint: "球在你这边，有新动静的在前。",
          emptyTitle: "没有要你拍板的事", emptyText: "AI 们在安静干活，有新情况会自己跳到这里。" },
   ai: { label: "AI 在做", groups: ["ai"], hint: "正在跑，需要你时会自己挪过去。",
@@ -1391,7 +1393,7 @@ function scopeName(sc) {
 }
 const GENERIC = new Set(["桌面", "主目录", "其他"]);
 function railData() {
-  // 项目和主题的计数与「全部会话」一致，首页的「全部」仍只计跟进中的会话。
+  // 项目和主题的计数包含已完成和已归类的历史会话，首页的「全部」只计跟进中的会话。
   const active = state.groups.reduce((a, g) => a.concat(g.items), []).filter(srcOk), you = new Set(viewItems("you", true).map(it => it.key));
   const sessions = active.concat(state.hidden.filter(srcOk), classifiedHistory().filter(srcOk));
   const cnt = sc => {
@@ -4991,6 +4993,12 @@ function ctxAfterRender(list) {
   });
 }
 function scard(s, si, faces) {
+  if (s.chatUrl) {
+    return '<article class="hcard"><div class="fc"></div><div class="hbody"><div class="htop"><h3>' +
+      esc(s.title) + '</h3><span class="chip sm tool">ChatGPT</span></div><p class="htext">' +
+      hl(s.matchedUrl) + '</p><div><a class="btn sec sm" href="' + esc(s.chatUrl) +
+      '" target="_blank" rel="noopener noreferrer">打开原对话' + ico("open", 12) + '</a></div></div></article>';
+  }
   const k = esc(s.key), open = hOpen[s.key], full = hFull[s.key];
   const id = "hs-" + domId(s.key), key = "clips[" + clip(s.key) + "]", hit = firstHit(s);
   const items = open ? (full ? full.items : []) : s.preview;
