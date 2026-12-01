@@ -31,6 +31,14 @@ class FavoriteOutputOriginsTest(unittest.TestCase):
         app.conn, app.lock = self.conn, threading.RLock()
         return app.action({"action": action, "arg": arg, "key": key})
 
+    def test_favorite_project_order_is_saved_independently_of_sidebar_projects(self):
+        self.assertTrue(self.action('order', {'view': 'rail', 'keys': ['alpha', 'beta']})[0])
+        self.assertTrue(self.action('order', {'view': 'outFavProjects', 'keys': ['beta', 'alpha']})[0])
+        self.assertEqual(ledger.load_order(self.conn), {'rail': ['alpha', 'beta'], 'outFavProjects': ['beta', 'alpha']})
+
+        self.assertTrue(self.action('order', {'view': 'rail', 'keys': ['alpha', 'gamma', 'beta']})[0])
+        self.assertEqual(ledger.load_order(self.conn)['outFavProjects'], ['beta', 'alpha'])
+
     def test_current_topic_project_wins_over_session_directory(self):
         key, url = 'codex:source', 'https://example.com/report.html'
         self.add(key, url, 900)

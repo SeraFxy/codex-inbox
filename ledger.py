@@ -4066,7 +4066,7 @@ def load_ask_dismiss(conn):
     return out
 
 
-ORDER_VIEWS = ("rail",)   # 拖过的顺序：rail 是左栏项目的顺序（存项目 key）。队列不再拖着排，改成置顶，见 load_pins
+ORDER_VIEWS = ("rail", "outFavProjects")   # 项目与主题、收藏的产出物各自保存项目顺序
 
 
 def load_order(conn):

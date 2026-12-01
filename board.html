@@ -227,8 +227,11 @@ kbd.k.lg { min-width: 22px; height: 22px; padding: 0 6px; border-radius: 6px; fo
 .rnav-caret { display: grid; place-items: center; }
 .ri.fav { padding-left: 26px; gap: 6px; }
 .rfg { flex: none; padding: 8px 10px 2px 26px; font-size: 12px; line-height: 16px; color: var(--bk-ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }   /* 收藏里的主题小标题 */
+.rof-tree > .rgroup { gap: 0; margin-top: 0; }
 .rof-tree .rnav-row > .rfold { width: 28px; }
 .rof-tree .ri.of-scope { padding-left: 28px; }
+.rof-tree .of-scope[draggable="true"] { cursor: grab; }
+.rof-tree .of-scope[draggable="true"]:active { cursor: grabbing; }
 .rof-tree .of-sub { margin-left: 16px; }
 .rof-tree .of-sub > .ri { color: var(--bk-ink-2); }
 .rof-tree .ri.fav { padding-left: 44px; padding-right: 36px; }
@@ -292,6 +295,8 @@ kbd.k.lg { min-width: 22px; height: 22px; padding: 0 6px; border-radius: 6px; fo
 }
 .rgroup.drop-before::before { top: -5px; }
 .rgroup.drop-after::after { bottom: -5px; }
+.rof-tree > .rgroup.drop-before::before { top: -1px; z-index: 1; }
+.rof-tree > .rgroup.drop-after::after { bottom: -1px; z-index: 1; }
 .dash { display: flex; align-items: center; gap: 12px; margin: 0 4px; padding: 16px; border: 1px dashed var(--bk-line-strong); border-radius: 14px; }
 .dash .tx { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .dash b { font-size: 14px; line-height: 20px; font-weight: 600; }
@@ -1722,7 +1727,7 @@ function renderRail(focusId) {
     html += "</div>";
   }
   html += railListRow("favoriteOutputs", ofavs.length, outFavsOpen, "toggleOutFavs");
-  if (outFavsOpen) html += '<div class="rnav-children">' + (ofavs.length ? outFavTree(ofavs, (state.order || {}).rail || []) : '<div class="rfg">还没有收藏的产出物</div>') + "</div>";
+  if (outFavsOpen) html += '<div class="rnav-children">' + (ofavs.length ? outFavTree(ofavs, outFavProjectOrder()) : '<div class="rfg">还没有收藏的产出物</div>') + "</div>";
   html += labelSec();
   html += autoSec();
   const nDone = viewItems("hidden", true).length;
@@ -1745,7 +1750,7 @@ function renderRail(focusId) {
 function railGroup(p) {
   // 左栏一个项目：项目行（⋯ 改名、归档）和它下面的主题
   const open = !railFold.has(p.key);
-  let html = '<div class="rgroup" data-p="' + esc(p.key) + '"><div class="rp"' + (p.archived ? "" : ' draggable="true"') + ">" + (p.topics.length ? '<button type="button" class="rfold" aria-label="' + (open ? "收起 " : "展开 ") + esc(p.label) +
+  let html = '<div class="rgroup" data-order-view="rail" data-p="' + esc(p.key) + '"><div class="rp"' + (p.archived ? "" : ' draggable="true"') + ">" + (p.topics.length ? '<button type="button" class="rfold" aria-label="' + (open ? "收起 " : "展开 ") + esc(p.label) +
     '" aria-expanded="' + open + '" data-p="' + esc(p.key) + '" onclick="foldProject(this)">' + ico(open ? "down" : "right", 14) + "</button>" : '<span class="rfold"></span>') +
     railItem(p.label, { t: "p", p: p.key }, p.c, "proj", p.archived ? null : "proj") +
     '<button type="button" class="ra" title="改名、归档" aria-label="「' + esc(p.label) + '」改名、归档" aria-haspopup="menu" aria-expanded="false" data-p="' + esc(p.key) +
@@ -1832,6 +1837,7 @@ function favGroups(favs) {
 }
 
 function outFavType(cat) { return OUT_FAV_TYPES.has(cat) ? cat : "other"; }
+function outFavProjectOrder() { return state?.order?.outFavProjects ?? state?.order?.rail ?? []; }
 function outFavGroups(favs, order) {
   const projects = new Map(), ranks = new Map(order.map((key, i) => [key, i]));
   const categories = [...OUT_FAV_TYPES.keys()];
@@ -1856,8 +1862,8 @@ function outFavFold(key, label, n, sub) {
   return '<div class="rnav-row' + (sub ? " of-sub" : "") + '"><button type="button" class="rfold" aria-label="' + esc(foldLabel) +
     '" aria-expanded="' + open + '" data-out-fav-fold="' + esc(key) + '" onclick="toggleOutFavFold(this)">' +
     ico(open ? "down" : "right", 14) + '</button><button type="button" class="ri of-scope' + (sub ? "" : " proj") +
-    '" data-out-fav-scope="' + esc(key) + '" onclick="goOutFavList(this.dataset.outFavScope)">' +
-    '<span class="nm" title="' + esc(label) + '">' + esc(label) + '</span><span class="n">' + num(n) + "</span></button></div>";
+    '"' + (sub ? "" : ' draggable="true"') + ' data-out-fav-scope="' + esc(key) + '" onclick="goOutFavList(this.dataset.outFavScope)">' +
+    '<span class="nm" title="' + esc(label + (sub ? "" : "（拖动排序）")) + '">' + esc(label) + '</span><span class="n">' + num(n) + "</span></button></div>";
 }
 function outFavRow(x) {
   const id = clip(x);
@@ -1870,13 +1876,16 @@ function outFavTree(favs, order) {
   let html = '<div class="rof-tree" id="out-fav-tree" role="group" aria-label="收藏的产出物">';
   for (const p of outFavGroups(favs, order)) {
     const pk = JSON.stringify(["project", p.key]);
+    html += '<div class="rgroup" data-order-view="outFavProjects" data-p="' + esc(p.key) + '">';
     html += outFavFold(pk, p.label, p.count, false);
-    if (!outFavOpen.has(pk)) continue;
-    html += '<div role="group" aria-label="' + esc(p.label) + ' 的收藏分类">';
-    for (const g of p.groups) {
-      const gk = JSON.stringify(["group", p.key, g.key]);
-      html += outFavFold(gk, g.label, g.items.length, true);
-      if (outFavOpen.has(gk)) html += g.items.map(outFavRow).join("");
+    if (outFavOpen.has(pk)) {
+      html += '<div role="group" aria-label="' + esc(p.label) + ' 的收藏分类">';
+      for (const g of p.groups) {
+        const gk = JSON.stringify(["group", p.key, g.key]);
+        html += outFavFold(gk, g.label, g.items.length, true);
+        if (outFavOpen.has(gk)) html += g.items.map(outFavRow).join("");
+      }
+      html += '</div>';
     }
     html += '</div>';
   }
@@ -2881,34 +2890,45 @@ railEl.addEventListener("drop", e => {
   if (d === "proj" || (d === "none" && it && it.projectKey !== p)) moveTo(key, clip(p), d === "none");
   else setTopic(key, d === "none" ? null : Number(d));
 });
-// 左栏拖项目换位置：整组（项目和它下面的主题）一起挪，顺序存在服务端
-let rdrag = null;
+// 项目整组移动，项目与主题、收藏的产出物分别保存顺序
+let rdrag = null, railOrderSaving = false;
 function railMark(e) {
   railEl.querySelectorAll(".rgroup.drop-before, .rgroup.drop-after").forEach(el => el.classList.remove("drop-before", "drop-after"));
-  const g = e && e.target.closest && e.target.closest(".rgroup");
-  if (!g || !rdrag || g.dataset.p === rdrag) return null;
-  const rect = g.getBoundingClientRect(), after = e.clientY > rect.top + rect.height / 2;
+  const g = e?.target?.closest?.(".rgroup[data-order-view]");
+  if (!g || !rdrag || g.dataset.orderView !== rdrag.view || g.dataset.p === rdrag.p) return null;
+  const anchor = rdrag.view === "outFavProjects" ? g.firstElementChild : g;
+  const rect = anchor.getBoundingClientRect(), after = e.clientY > rect.top + rect.height / 2;
   g.classList.add(after ? "drop-after" : "drop-before");
   return { p: g.dataset.p, after };
 }
-function railMove(e) {
-  const at = railMark(e), p = rdrag;
+async function railMove(e) {
+  const at = railMark(e), { p, view } = rdrag;
   rdrag = null;
   if (!at) return;
   e.preventDefault();
-  const keys = railData().projects.map(x => x.key).filter(k => k !== p);
-  keys.splice(keys.indexOf(at.p) + (at.after ? 1 : 0), 0, p);
-  setLocal({ order: Object.assign({}, state.order, { rail: keys }) });
-  renderRail();
-  post("order", "", { view: "rail", keys }).then(res => { if (!res.ok) toast(res.message || "顺序没存上"); }, () => toast("顺序没存上：本机服务没响应"));
+  const projects = view === "rail" ? railData().projects : outFavGroups(state.outFavs || [], outFavProjectOrder());
+  const previous = projects.map(x => x.key), keys = previous.filter(k => k !== p), index = keys.indexOf(at.p);
+  if (index === -1 || !previous.includes(p)) return;
+  keys.splice(index + Number(at.after), 0, p);
+  if (keys.every((key, i) => key === previous[i])) return;
+  railOrderSaving = true;
+  try {
+    const res = await post("order", "", { view, keys });
+    if (!res.ok) { toast(res.message || "顺序没存上"); return; }
+    setLocal({ order: { ...state.order, [view]: keys } });
+    renderRail();
+  } catch (e) { toast("顺序没存上：本机服务没响应"); }
+  finally { railOrderSaving = false; }
 }
 railEl.addEventListener("dragstart", e => {
-  const g = e.target.closest && e.target.closest(".rp") && e.target.closest(".rgroup");
+  const g = e.target.closest?.('[draggable="true"]')?.closest(".rgroup[data-order-view]");
   if (!g) return;
-  rdrag = g.dataset.p; closeMenu(); closeTag();
+  if (railOrderSaving) { e.preventDefault(); return; }
+  const moving = { p: g.dataset.p, view: g.dataset.orderView };
+  rdrag = moving; closeMenu(); closeTag();
   e.dataTransfer.effectAllowed = "move";
-  e.dataTransfer.setData("text/plain", rdrag);
-  requestAnimationFrame(() => g.classList.add("dragging"));
+  e.dataTransfer.setData("text/plain", moving.p);
+  requestAnimationFrame(() => { if (rdrag === moving) g.classList.add("dragging"); });
 });
 railEl.addEventListener("dragend", () => {
   railMark(null);
