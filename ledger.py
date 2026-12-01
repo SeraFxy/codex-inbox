@@ -2700,7 +2700,7 @@ def matching_session_titles(conn, terms, tool):
 
 
 def matching_chatgpt_links(sources, words):
-    """按已登记的网址查到 ChatGPT 原对话入口。"""
+    """按已登记的网址查到来源对话。"""
     if not isinstance(sources, (list, tuple)) or len(words) != 1 or not URL_WORD_RE.match(words[0]):
         return {}
     wanted = words[0].casefold()
@@ -2722,7 +2722,7 @@ def matching_chatgpt_links(sources, words):
             continue
         if len(registered) == 1 and registered[0].casefold() == wanted:
             key = "chatgpt:" + sid
-            found[key] = {"key": key, "tool": "chatgpt", "title": title.strip(), "chatUrl": chat,
+            found[key] = {"key": key, "tool": "chatgpt", "title": title.strip(),
                           "matchedUrl": url.strip(), "lastTs": parse_iso(source.get("at")) or 0}
     return found
 

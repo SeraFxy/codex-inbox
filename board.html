@@ -4993,11 +4993,11 @@ function ctxAfterRender(list) {
   });
 }
 function scard(s, si, faces) {
-  if (s.chatUrl) {
+  if (s.tool === "chatgpt") {
     return '<article class="hcard"><div class="fc"></div><div class="hbody"><div class="htop"><h3>' +
       esc(s.title) + '</h3><span class="chip sm tool">ChatGPT</span></div><p class="htext">' +
-      hl(s.matchedUrl) + '</p><div><a class="btn sec sm" href="' + esc(s.chatUrl) +
-      '" target="_blank" rel="noopener noreferrer">打开原对话' + ico("open", 12) + '</a></div></div></article>';
+      hl(s.matchedUrl) + '</p><div><a class="btn sec sm" href="' + esc(s.matchedUrl) +
+      '" target="_blank" rel="noopener noreferrer">打开网页' + ico("open", 12) + '</a></div></div></article>';
   }
   const k = esc(s.key), open = hOpen[s.key], full = hFull[s.key];
   const id = "hs-" + domId(s.key), key = "clips[" + clip(s.key) + "]", hit = firstHit(s);

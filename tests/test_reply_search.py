@@ -49,7 +49,7 @@ class ReplySearchTest(unittest.TestCase):
     def search(self, query, handoff=True, **kwargs):
         return ledger.search_sessions(self.conn, query, handoff=handoff, cross=False, **kwargs)
 
-    def test_registered_chatgpt_link_opens_the_source_without_counting_as_local_history(self):
+    def test_registered_chatgpt_link_shows_its_source_without_counting_as_local_history(self):
         link = "https://example.com/report"
         chat = "https://chatgpt.com/c/" + CODEX_ID
         sources = [
@@ -63,8 +63,8 @@ class ReplySearchTest(unittest.TestCase):
         result = self.search(link, **options)
         self.assertEqual((result["total"], result["promptTotal"], result["outputHits"]), (1, 0, 0))
         session, = result["sessions"]
-        self.assertEqual((session["title"], session["chatUrl"], session["matchedUrl"]),
-                         ("Example report", chat, link + "/#details"))
+        self.assertEqual((session["key"], session["title"], session["matchedUrl"]),
+                         ("chatgpt:" + CODEX_ID, "Example report", link + "/#details"))
         self.assertEqual(self.search(link + "/#other", **options)["total"], 1)
         self.assertEqual(self.search(link + "-other", **options)["total"], 0)
         self.assertEqual(self.search(link, offset=1, **options)["sessions"], [])
