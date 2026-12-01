@@ -975,10 +975,10 @@ mark { background: var(--bk-lime-mark); color: #1B2026; border-radius: 3px; box-
     </nav>
   </div>
   <div class="hsearch">
-    <label for="q" class="sr-only">搜索我说过的话和 AI 给的产出物</label>
+    <label for="q" class="sr-only">搜索对话、会话标题和产出物</label>
     <div class="search">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-      <input id="q" type="search" autocomplete="off" placeholder="搜原话、链接、标题、会话名或搜索标签，多个词用空格隔开">
+      <input id="q" type="search" autocomplete="off" placeholder="搜对话、会话名、标签或产出物，多个词用空格隔开">
       <button type="button" class="btn ghost xs" id="q-clear" aria-label="清空搜索" hidden onclick="clearSearch()" style="width: 28px; padding: 0"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       <kbd class="k lg">/</kbd>
     </div>
@@ -4605,12 +4605,12 @@ async function saveTag(reset) {
 }
 
 // ---------------- 我说过的话（按会话）
-// 搜索页三个标签：全部（默认，两边一起列）、我说过的话、产出物（只看一边）
+// 搜索页三个标签：全部（含 AI 回复）、我说过的话、产出物
 const TAB_HASH = { search: "#search", history: "#history", outputs: "#outputs", favoriteOutputs: "#favorite-outputs",
   favoriteSessions: "#favorite-sessions", labels: "#labels", autos: "#autos" };
 let tab = Object.keys(TAB_HASH).find(t => TAB_HASH[t] === location.hash) || store("ledger.tab") || "board";
 let sq = "";   // 搜索框里的词：「我说过的话」和「产出物」共用，切换标签页不清空
-let hMode = "", hPromptTotal = 0;   // 上次搜的是哪个标签：只有「全部」带上压缩时的交接
+let hMode = "", hPromptTotal = 0, hReplyIndexing = false;
 let hq = "", hSessions = [], hTotal = 0, hAll = 0, hAllSessions = 0, hSince = "", hOutHits = 0, hOuts = [], hTimer = null, hLoaded = false, hReady = false, hRequest = 0;
 const hFull = {};      // 会话 key -> 这个会话里你说过的全部话、目标
 const hOpen = {};      // 展开的会话
@@ -4680,9 +4680,13 @@ async function search(q, more) {
   if (!more) Object.keys(hCtx).forEach(k => delete hCtx[k]);   // 换了搜索词：前后对话是跟着上一次搜到的那句开的，收起
   hSessions = more ? hSessions.concat(res.sessions) : res.sessions;
   hTotal = res.total; hAll = res.all; hAllSessions = res.allSessions; hSince = res.since;
+  hReplyIndexing = !!res.replyIndexing;
   if (!more) { hOutHits = res.outputHits || 0; hOuts = res.outputs || []; hPromptTotal = res.promptTotal != null ? res.promptTotal : res.total; }
   hReady = true;
   if (tab === "history" || tab === "search") renderHistory();
+  if (hReplyIndexing && !more && !hSessions.length) setTimeout(() => {
+    if (request === hRequest && tab === "search" && sq === q) search(q);
+  }, 2500);
 }
 async function toggleSession(key) {
   if (selecting()) return;
@@ -4718,7 +4722,7 @@ function snippetStart(text, q) {
   const start = at > 120 ? at - 60 : 0;
   return start && /[\udc00-\udfff]/.test(text[start]) ? start - 1 : start;
 }
-// 从搜索结果跳回看板：定位到命中的那一条。聊天记录（你说的、它问你的、替你定的、给过的链接）打开对话历史并停在那条；
+// 从搜索结果跳回看板：原话、回复和链接等聊天记录打开对话历史并停在命中处；
 // 压缩摘要、目标、状态就在详情里，滚过去标亮。不在看板上的会话也能看对话历史
 let dHit = null;   // 详情里要标亮的：{ key, kind, q, scroll }
 const HIT_SPOT = { handoff: "#ds-handoff .handoff", goal: ".sum-goal", status: ".sum-now" };
@@ -4753,11 +4757,11 @@ function firstHit(s) {
   const p = (s.preview || []).find(x => ws.some(w => String(x.text || "").toLowerCase().includes(w)));
   if (p) return { kind: "you", ts: p.ts, text: p.text };
   if (s.handoff) return { kind: "handoff", ts: s.handoff.ts, text: s.handoff.text };
-  const n = (s.notes || [])[0];
-  return n ? { kind: n.kind, ts: n.ts, text: n.text, url: n.url } : null;
+  return (s.notes || [])[0] || null;
 }
 function line(it, id, key, title) {
   const text = it.text.replace(/\r\n?/g, "\n");
+  const hit = { kind: "you", ts: it.ts, text, messageId: it.id };
   const long = text.length > 300 || text.split("\n").length > 6;
   const open = hLong[id], start = long && !open ? snippetStart(text) : 0;
   const imgs = (it.images || []).length ? '<div class="thumbs">' + it.images.map(f =>
@@ -4766,7 +4770,7 @@ function line(it, id, key, title) {
     '<div class="hx"><p class="htext' + (long && !open ? " clamp" : "") + '">' + (start ? "…" : "") +
     "<span" + markAttrs(key, it.id, start) + ">" + hl(text.slice(start)) + "</span></p>" + imgs + "</div>" +
     '<span class="hacts">' + (long ? btn(open ? "收起" : "展开全文", "hLong['" + id + "']=!hLong['" + id + "'];renderHistory()", "ghost xs") : "") +
-    ctxBtn(key, "you", it.ts, text) + (title != null ? hitBtn(key, { kind: "you", ts: it.ts, text }, title) : "") + btn("复制", "copyClip(" + clip(text) + ")", "ghost xs") + "</span></div>";
+    ctxBtn(key, hit) + (title != null ? hitBtn(key, hit, title) : "") + btn("复制", "copyClip(" + clip(text) + ")", "ghost xs") + "</span></div>";
 }
 function sessExtra(full) {
   if (!full || !full.goal) return "";
@@ -4775,34 +4779,38 @@ function sessExtra(full) {
 }
 function hoLine(h, key, title) {
   // 搜索结果里：压缩时的交接对上的那一段
+  const hit = { kind: "handoff", ts: h.ts, text: h.text };
   return '<div class="hline"><span class="ht" title="' + esc(when(h.ts)) + ' 上下文压缩时写的摘要">压缩摘要</span><div class="hx"><p class="htext"' +
     markAttrs(key, h.id) + ">" + hl(h.text) + "</p></div>" +
-    '<span class="hacts">' + ctxBtn(key, "handoff", h.ts, h.text) + (title != null ? hitBtn(key, { kind: "handoff", ts: h.ts, text: h.text }, title) : "") + "</span></div>";
+    '<span class="hacts">' + ctxBtn(key, hit) + (title != null ? hitBtn(key, hit, title) : "") + "</span></div>";
 }
-// 搜索结果里：AI 问你的 ❓、替你定的 🧭、📌 状态行、🎯 目标里对上的那一句（只在「全部」里搜）
-const NOTE_KIND = { ask: ["它问你", "它问你、要你拍板的事"], call: ["替你定", "它没问你、自己定了的事"], status: ["状态", "它最后写的状态行"], goal: ["目标", "这个会话的目标和完成标准"], link: ["给过链接", "它在这一轮回复里给过这个链接"] };
+// 「全部」搜索里，来自 AI 回复或任务记录的命中。
+const NOTE_KIND = { reply: ["AI 回复", "AI 回复正文"], ask: ["它问你", "它问你、要你拍板的事"], call: ["替你定", "它没问你、自己定了的事"], status: ["状态", "它最后写的状态行"], goal: ["目标", "这个会话的目标和完成标准"], link: ["给过链接", "它在这一轮回复里给过这个链接"] };
 function noteLine(n, key, title) {
   const k = NOTE_KIND[n.kind] || ["AI", ""];
   return '<div class="hline"><span class="ht" title="' + esc((n.ts ? when(n.ts) + " · " : "") + k[1]) + '">' + k[0] + '</span><div class="hx"><p class="htext"' +
     markAttrs(key, n.id) + ">" + hl(n.text) + "</p></div>" +
-    '<span class="hacts">' + ctxBtn(key, n.kind, n.ts, n.text) + (title != null ? hitBtn(key, { kind: n.kind, ts: n.ts, text: n.text, url: n.url }, title) : "") + "</span></div>";
+    '<span class="hacts">' + ctxBtn(key, n) + (title != null ? hitBtn(key, n, title, undefined, n.kind === "reply" ? "定位这条回复" : "") : "") + "</span></div>";
 }
 // 前后对话：搜到的那一句（你说的、它问你的、替你定的、状态、目标、交接）在对话里前后各几条，就在结果卡片里展开。
 // 对话从 /api/transcript 取，和「对话历史」同一份，一个会话只取一次
 const hTr = {};    // 会话 key -> { items, loading, at }
 const hCtx = {};   // 会话 key -> { a: 搜到的那一句 { kind, ts, text }, before, after, scroll }
 const CTX_N = 3, CTX_MORE = 6;
-function ctxOn(key, kind, ts) { const c = hCtx[key]; return !!c && c.a.kind === kind && c.a.ts === ts; }
-function ctxBtn(key, kind, ts, text) {
-  if (!key || !ts) return "";
-  const on = ctxOn(key, kind, ts);
-  return btn(on ? "收起前后" : "前后对话", "ctxOpen('" + esc(key) + "','" + kind + "'," + ts + "," + clip(text) + ")", "ghost xs" + (on ? " on" : ""),
+function ctxOn(key, hit) {
+  const c = hCtx[key];
+  return !!c && c.a.kind === hit.kind && c.a.ts === hit.ts && c.a.messageId === hit.messageId;
+}
+function ctxBtn(key, hit) {
+  if (!key || (!hit.ts && !hit.messageId)) return "";
+  const on = ctxOn(key, hit);
+  return btn(on ? "收起前后" : "前后对话", "ctxOpen(clips[" + clip(key) + "],clips[" + clip(hit) + "])", "ghost xs" + (on ? " on" : ""),
     on ? "" : "看这一句前后你和 AI 说了什么", 'aria-pressed="' + on + '"');
 }
-async function ctxOpen(key, kind, ts, ci) {
+async function ctxOpen(key, hit) {
   if (selecting()) return;
-  if (ctxOn(key, kind, ts)) return ctxClose(key);
-  hCtx[key] = { a: { kind, ts, text: clips[ci] || "" }, before: CTX_N, after: CTX_N, scroll: true };
+  if (ctxOn(key, hit)) return ctxClose(key);
+  hCtx[key] = { a: hit, before: CTX_N, after: CTX_N, scroll: true };
   const tr = hTr[key];
   if (tr && (tr.loading || Date.now() - tr.at < 60000)) return renderHistory();   // 一分钟内取过的直接用
   hTr[key] = { loading: true, items: tr && tr.items, at: Date.now() };
@@ -4831,6 +4839,10 @@ function ctxMore(key, dir) {
 // 在对话里找到搜到的那一句：时间对得上的优先（它问你的、替你定的、状态都记着是哪一轮写的），
 // 其次找含搜索词、时间最近的；都没有（对话记录已经清掉了）就把台账记下的那句按时间插进去
 function ctxFind(items, a) {
+  if (a.messageId) {
+    const at = items.findIndex(m => m.id === a.messageId);
+    if (at >= 0) return { items, at };
+  }
   const want = a.kind === "you" ? "you" : a.kind === "handoff" ? "handoff" : "it";
   const words = (a.url ? [a.url] : qWords(a.q != null ? a.q : hq)).map(w => w.toLowerCase());
   let best = -1, bd = Infinity, wb = -1, wd = Infinity;
@@ -4950,21 +4962,23 @@ function dayHead(ts) {
   return '<div class="dayh"><b>' + label + "</b><span>" + (diff >= -1 ? md(ts) + " " : "") + week(ts) + "</span></div>";
 }
 function renderHistory() {
-  // 「全部」：AI 给的产出物（前 3 个）和你说过的话一起列；「我说过的话」：只列你说过的话
+  // 「全部」把会话命中和产出物放在一起。
   const all = tab === "search";
   segCounts(hPromptTotal, hOutHits);
   document.getElementById("hsum").innerHTML = (hq
     ? '<span class="mono hit">找到 ' + (all ? num(hOutHits) + " 个产出物、" : "") + num(hTotal) + " 个会话</span>"
     : '<span class="mono">共 ' + num(hAllSessions) + " 个会话 · " + num(hAll) + " 句 · 最早到 " + esc(hSince) + "</span>") +
-    '<span class="note">' + ico("info", 13) + (all ? "同时搜会话标题、你说过的话、会话标签、产出物和任务记录"
+    '<span class="note">' + ico("info", 13) + (all ? "同时搜会话标题、对话正文、会话标签、产出物和任务记录"
       : "搜索你说过的话和会话标签") + "</span>";
   const list = document.getElementById("hlist");
   const cross = all && hq && hOuts.length ? xblock("AI 给的产出物", "产出物", hOutHits, "goOutputs(sq)", hOuts.map(o => orow(o, hq)).join("")) : "";
   if (hq && !hSessions.length) {
     const other = !all && hOutHits;   // 只看「我说过的话」时没有，但产出物里有
     list.innerHTML = cross + '<div class="dash" style="margin: 0; padding: 20px; gap: 14px">' + face("search", 36) + '<span class="tx"><b>' +
-      (cross || other ? "你没说过「" + esc(hq) + "」" : "翻遍了，没找到「" + esc(hq) + "」") + "</b><span>" +
-      (cross ? "上面是 AI 给你的产出物里对得上的。" : other ? "AI 给你的产出物里有 " + num(hOutHits) + " 个对得上。" : "换个说法，或者少打几个词试试。") + "</span></span>" +
+      (all && hReplyIndexing ? "正在索引 AI 回复" : other ? "你没说过「" + esc(hq) + "」" :
+        "会话里没找到「" + esc(hq) + "」") + "</b><span>" +
+      (all && hReplyIndexing ? "索引完成后会自动更新结果。" : cross ? "上面的产出物里有匹配。" :
+        other ? "AI 给你的产出物里有 " + num(hOutHits) + " 个对得上。" : "换个说法，或者少打几个词试试。") + "</span></span>" +
       (other ? btn("去产出物里看", "setTab('outputs')", "sec sm", "", 'style="margin-left: auto"') : "") + "</div>";
     paintContentMarks(list);
     return;

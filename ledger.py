@@ -115,6 +115,14 @@ CREATE TABLE IF NOT EXISTS prompts (id TEXT PRIMARY KEY, session_key TEXT, tool 
   project TEXT, cwd TEXT, title TEXT);
 CREATE INDEX IF NOT EXISTS prompts_ts ON prompts(ts);
 CREATE INDEX IF NOT EXISTS prompts_session ON prompts(session_key, ts);
+CREATE TABLE IF NOT EXISTS reply_files (
+  path TEXT PRIMARY KEY, session_key TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL,
+  size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, offset INTEGER NOT NULL, tail BLOB NOT NULL, state TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS reply_files_session ON reply_files(session_key, mtime_ns);
+CREATE TABLE IF NOT EXISTS replies (
+  path TEXT NOT NULL, session_key TEXT NOT NULL, message_id TEXT NOT NULL, ts REAL NOT NULL, text TEXT NOT NULL,
+  PRIMARY KEY (path, message_id));
+CREATE INDEX IF NOT EXISTS replies_session ON replies(session_key, ts);
 CREATE TABLE IF NOT EXISTS names (session_key TEXT PRIMARY KEY, title TEXT, at REAL);
 CREATE TABLE IF NOT EXISTS session_labels (
   session_key TEXT NOT NULL, label TEXT NOT NULL, folded TEXT NOT NULL, PRIMARY KEY (session_key, folded));
@@ -1027,7 +1035,7 @@ def note_pr_link(st, ts, rec):
 
 
 def note_links(st, ts, text):
-    if text and ("http" in text or "/" in text):
+    if not st.get("_dry") and text and ("http" in text or "/" in text):
         found = extract_links(text, st.get("cwd") or "")
         if found:
             st.setdefault("new_links", []).extend([ts, u, l, c] for u, l, c in found)
@@ -1247,6 +1255,8 @@ def on_final(st, text, ts):
     st["final_ts"] = ts or st["final_ts"]
     if text.strip():
         st["last_text"] = text[-6000:]
+    if st.get("_dry"):
+        return
     note_asks(st, text, ts or time.time())
     note_calls(st, text, ts or time.time())
     close_asks(st, text, ts or time.time())
@@ -2449,7 +2459,8 @@ def session_known(conn, key):
         return True
     return any(conn.execute("SELECT 1 FROM " + table + " WHERE " + col + "=? LIMIT 1", (key,)).fetchone()
                for table, col in (("sessions", "key"), ("prompts", "session_key"), ("links", "session_key"),
-                                  ("goals", "session_key"), ("handoffs", "session_key"), ("ai_notes", "session_key")))
+                                  ("goals", "session_key"), ("handoffs", "session_key"), ("ai_notes", "session_key"),
+                                  ("replies", "session_key")))
 
 
 def session_labels(conn, key):
@@ -2581,7 +2592,7 @@ def search_words(q):
 def link_target(q):
     """搜索词指向一个具体的链接或编号时 -> (links 表上的条件, 参数, 它是不是 MR 和流水线, 搜其他字段用的词)；否则 None。
     认粘贴的链接，和 !970、MR !970、MR 970、#91761、流水线 91761、970 这些写法（📌 行里就写「MR !970」）。
-    AI 回复的正文不进索引，它给过的链接只记在 links 表里，要找「哪个会话给过这个链接」只能靠它。"""
+    links 表保留给过的链接，可用编号或链接的其他写法找到同一条记录。"""
     words = search_words(q)
     if len(words) == 1 and URL_WORD_RE.match(words[0]):
         w = words[0]
@@ -2639,15 +2650,18 @@ def search_prompts(conn, q, limit=100, offset=0):
             "all": first[1], "since": fmt_time(first[0], now) if first[0] else ""}
 
 
-def handoff_snippet(text, q):
-    """交接里第一个命中词前后各取一段，压成一行，给搜索结果当预览。"""
+def search_snippet(text, q, strip_markdown=False):
+    """第一个命中词前后各取一段，压成一行，给搜索结果当预览。"""
     low, at = text.lower(), -1
     for w in search_words(q):
         i = low.find(w.lower())
         if i >= 0 and (at < 0 or i < at):
             at = i
     a = max(0, at - 80)
-    out = re.sub(r"\s+", " ", re.sub(r"[#*`]+", "", text[a:max(at, 0) + 320])).strip()
+    out = text[a:max(at, 0) + 320]
+    if strip_markdown:
+        out = re.sub(r"[#*`]+", "", out)
+    out = re.sub(r"\s+", " ", out).strip()
     return ("…" if a else "") + out + ("…" if max(at, 0) + 320 < len(text) else "")
 
 
@@ -2687,8 +2701,8 @@ def matching_session_titles(conn, terms, tool):
 def search_sessions(conn, q, limit=50, offset=0, tool="", cross=True, handoff=False):
     """按会话汇总：有命中的会话按最近一次命中排序，每个会话带最多 3 条命中预览。tool = claude / codex 时只看这个工具的。
     cross：搜第一页时顺带搜产出物，带回总数和前 3 个，页面上两边一起列（不用先想清楚是你说的还是 AI 给的）。
-    handoff：「全部」也搜当前会话标题、压缩摘要、AI 问你的 ❓、替你定的 🧭、📌 状态和目标。标题匹配排在其他会话前面。
-    只在这些里对上的会话，命中数记 0，排序按它们写的时间。搜的是一个链接或编号时，也列给过它的会话（AI 的回复正文不进索引）。"""
+    handoff：「全部」也搜当前会话标题、AI 回复、压缩摘要、AI 问你的 ❓、替你定的 🧭、📌 状态和目标。标题匹配优先。
+    hits 只计原话条数。搜链接或编号时，也列给过它的会话。"""
     now = time.time()
     terms = search_words(q)
     labels = [_label_term(w) for w in terms]
@@ -2727,6 +2741,8 @@ def search_sessions(conn, q, limit=50, offset=0, tool="", cross=True, handoff=Fa
             gargs += hargs + targ
         parts += ["SELECT session_key, 0, ts FROM ai_notes WHERE " + hwhere + tw, "SELECT session_key, 0, at FROM goals WHERE " + gwhere + tw]
         gargs += hargs + targ + hargs + targ
+        parts.append("SELECT session_key, 0, MAX(ts) FROM replies WHERE " + hwhere + tw + " GROUP BY session_key")
+        gargs += hargs + targ
         if target:
             parts.append("SELECT session_key, 0, ts FROM links l WHERE (" + target[0] + ")" + tw)
             gargs += target[1] + targ
@@ -2767,10 +2783,13 @@ def search_sessions(conn, q, limit=50, offset=0, tool="", cross=True, handoff=Fa
         if words:
             h = conn.execute("SELECT ts, text FROM handoffs WHERE session_key=? AND " + hwhere, [key] + hargs).fetchone()
             if h:
-                text = handoff_snippet(h["text"], q)
+                text = search_snippet(h["text"], q, strip_markdown=True)
                 ho = {"ts": h["ts"], "text": text, "id": history_id("handoff-snippet", h["ts"], text)}
-            notes = [{"kind": n["kind"], "ts": n["ts"] or 0, "text": n["text"]} for n in conn.execute(
-                "SELECT kind, ts, text FROM ai_notes WHERE session_key=? AND " + hwhere + " ORDER BY ts DESC LIMIT 3", [key] + hargs)]
+            notes = [{"kind": "reply", "ts": m["ts"], "text": search_snippet(m["text"], q), "messageId": m["message_id"]}
+                     for m in conn.execute("SELECT DISTINCT message_id, ts, text FROM replies WHERE session_key=? AND " +
+                                           hwhere + " ORDER BY ts DESC, message_id LIMIT 3", [key] + hargs)]
+            notes.extend({"kind": n["kind"], "ts": n["ts"] or 0, "text": n["text"]} for n in conn.execute(
+                "SELECT kind, ts, text FROM ai_notes WHERE session_key=? AND " + hwhere + " ORDER BY ts DESC LIMIT 3", [key] + hargs))
             g = conn.execute("SELECT goal, criteria, at FROM goals WHERE session_key=? AND " + gwhere, [key] + hargs).fetchone()
             if g:
                 notes.append({"kind": "goal", "ts": g["at"] or 0, "text": (g["goal"] or "") + ("｜完成标准：" + g["criteria"] if g["criteria"] else "")})
@@ -2909,6 +2928,126 @@ def transcript_history(tool, paths):
 
 def history_id(*parts):
     return hashlib.sha256(json.dumps(parts).encode("ascii")).hexdigest()
+
+
+REPLY_RECORD_KEYS = {
+    "claude": tuple(k.encode() for k in CLAUDE_KEYS),
+    "codex": tuple(k.encode() for k in CODEX_KEYS + ('"compacted"',)),
+}
+REPLY_STATE_KEYS = ("turn", "turn_text", "_history_progress", "entrypoint", "source", "thread_source",
+                    "custom_title", "ai_title", "cwd")
+
+
+def reply_tail(source, offset):
+    start = max(0, offset - 4096)
+    source.seek(start)
+    return hashlib.sha256(source.read(offset - start)).digest()
+
+
+def reply_records(source, offset, size):
+    """逐行读取此次扫描的文件范围，留着尚未写完的末行，下次从同一位置接着读。"""
+    source.seek(offset)
+    while offset < size:
+        raw = source.readline(min(LINE_MAX, size - offset))
+        if not raw:
+            break
+        end = offset + len(raw)
+        complete = raw.endswith(b"\n")
+        if not complete:
+            # 超长记录通常含图片或工具结果。分段略过，避免一次读入整行。
+            raw = b""
+            while end < size and not complete:
+                chunk = source.readline(min(1 << 20, size - end))
+                if not chunk:
+                    break
+                end += len(chunk)
+                complete = chunk.endswith(b"\n")
+        if not complete:
+            break
+        yield end, raw
+        offset = end
+
+
+def index_reply_file(conn, tool, path, old):
+    """用对话历史的解析规则取回复。对话文件只读，索引和读取位置一起提交。"""
+    sid = session_id_from_path(tool, path)
+    key = tool + ":" + sid
+    st = new_state(tool, sid, path)
+    collected, rows = [], []
+    with open(path, "rb") as source:
+        info = os.fstat(source.fileno())
+        appended = (old is not None and (old["device"], old["inode"]) == (info.st_dev, info.st_ino)
+                    and info.st_size > old["size"] and reply_tail(source, old["offset"]) == old["tail"])
+        offset = old["offset"] if appended else 0
+        if appended:
+            st.update(json.loads(old["state"]))
+        st["_dry"], st["_collect"] = True, collected
+        parse = claude_line if tool == "claude" else codex_line
+        markers = REPLY_RECORD_KEYS[tool]
+        for offset, raw in reply_records(source, offset, info.st_size):
+            if tool == "claude" and raw.startswith((b'{"type":"api-request-blob"', b'{"type":"api-request-shape"')):
+                continue
+            if not any(k in raw for k in markers):
+                continue
+            parse(st, raw.decode("utf-8", "replace"))
+            for m in collected:
+                if m["kind"] == "it" and m["text"]:
+                    rows.append((path, key, history_id("it", m["ts"], m["text"]), m["ts"], m["text"]))
+            collected.clear()
+        tail = reply_tail(source, offset)
+    live = os.stat(path)
+    if ((live.st_dev, live.st_ino) != (info.st_dev, info.st_ino) or live.st_size < info.st_size
+            or (live.st_size == info.st_size and live.st_mtime_ns != info.st_mtime_ns)):
+        return
+    # 搜索沿用看板的来源边界。旧版 Codex 的 session_meta 可能没有 thread_source。
+    if tool == "claude":
+        eligible = not st["entrypoint"].startswith("sdk")
+    else:
+        eligible = (st["source"] not in CODEX_AGENT_SOURCES and
+                    (st["thread_source"] == "user" or (st["thread_source"] in ("", "None") and
+                     (st["source"] in CODEX_USER_SOURCES or codex_user_thread(sid)))))
+    state = json.dumps({k: st[k] for k in REPLY_STATE_KEYS if k in st}, ensure_ascii=False)
+    with conn:
+        if not appended or not eligible:
+            conn.execute("DELETE FROM replies WHERE path=?", (path,))
+        if eligible:
+            conn.executemany("INSERT OR IGNORE INTO replies VALUES (?,?,?,?,?)", rows)
+        conn.execute("INSERT OR REPLACE INTO reply_files VALUES (?,?,?,?,?,?,?,?,?)",
+                     (path, key, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, offset, tail, state))
+
+
+def sync_reply_index(conn):
+    files = [("claude", p) for p in glob.glob(os.path.join(CLAUDE_PROJECTS, "*", "*.jsonl"))]
+    files += [("codex", p) for p in glob.glob(os.path.join(CODEX_HOME, "sessions", "*", "*", "*", "*.jsonl"))]
+    files += [("codex", p) for p in glob.glob(os.path.join(CODEX_HOME, "archived_sessions", "*.jsonl"))]
+    indexed = {r["path"]: r for r in conn.execute("SELECT * FROM reply_files")}
+    with conn:
+        for path in indexed.keys() - {p for _, p in files}:
+            try:
+                os.stat(path)
+            except (FileNotFoundError, NotADirectoryError):
+                conn.execute("DELETE FROM replies WHERE path=?", (path,))
+                conn.execute("DELETE FROM reply_files WHERE path=?", (path,))
+            except OSError:
+                continue
+    changed = []
+    for tool, path in files:
+        if not UUID_RE.fullmatch(session_id_from_path(tool, path)):
+            continue
+        info, old = safe_stat(path), indexed.get(path)
+        if info and (old is None or (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) !=
+                     (old["device"], old["inode"], old["size"], old["mtime_ns"])):
+            changed.append((info.st_mtime_ns, tool, path))
+    for _, tool, path in sorted(changed, reverse=True):
+        try:
+            index_reply_file(conn, tool, path, indexed.get(path))
+        except OSError:
+            continue   # 文件在扫描期间被移走或尚未可读，下一次重新检查
+
+
+def reply_file_state(conn, key):
+    row = conn.execute("SELECT state FROM reply_files WHERE session_key=? ORDER BY mtime_ns DESC LIMIT 1", (key,)).fetchone()
+    return json.loads(row["state"]) if row else {}
 
 
 def message_favorites(conn, key=""):
@@ -3153,7 +3292,7 @@ def session_briefs(conn, keys, now):
         for k in missing:
             tool, _, sid = k.partition(":")
             got = conn.execute("SELECT data FROM sessions WHERE key=?", (k,)).fetchone()
-            st = json.loads(got["data"]) if got else {}
+            st = json.loads(got["data"]) if got else reply_file_state(conn, k)
             thread = threads.get(sid) if tool == "codex" else None
             native_title = codex_title(thread, titles.get(sid)) if tool == "codex" else ""
             title = names.get(k) or native_title or st.get("custom_title") or readable(st.get("ai_title"))
@@ -4159,11 +4298,13 @@ def history_task_detail(conn, cfg, key, now=None):
         first = conn.execute("SELECT text FROM prompts WHERE session_key=? ORDER BY ts LIMIT 1", (key,)).fetchone()
         last = conn.execute("SELECT text, ts, cwd FROM prompts WHERE session_key=? ORDER BY ts DESC LIMIT 1", (key,)).fetchone()
         st["custom_title"] = brief["title"]
-        st["cwd"] = thread.cwd if thread else ""
+        st["cwd"] = thread.cwd if thread else reply_file_state(conn, key).get("cwd", "")
         output_ts = conn.execute("SELECT MAX(ts) FROM links WHERE session_key=?", (key,)).fetchone()[0]
+        reply_ts = conn.execute("SELECT MAX(ts) FROM replies WHERE session_key=?", (key,)).fetchone()[0]
         st["last_ts"] = max((last["ts"] if last else 0) or 0, (goal["at"] if goal else 0) or 0,
-                            (handoff["ts"] if handoff else 0) or 0, output_ts or 0, thread.updated_at if thread else 0)
-        headline = "会话标题来自 Codex" if thread and not (last or goal or handoff or output_ts) else "台账保留了这个会话的历史记录"
+                            (handoff["ts"] if handoff else 0) or 0, output_ts or 0, reply_ts or 0,
+                            thread.updated_at if thread else 0)
+        headline = "会话标题来自 Codex" if thread and not (last or goal or handoff or output_ts or reply_ts) else "台账保留了这个会话的历史记录"
         if last:
             st.update(cwd=last["cwd"], last_user_ts=last["ts"], last_prompt=last["text"],
                       first_prompt=first["text"], n_prompts=conn.execute(
@@ -4508,9 +4649,12 @@ def open_session(conn, key):
         p = conn.execute("SELECT cwd FROM prompts WHERE session_key=? LIMIT 1", (key,)).fetchone()
         tool, _, sid = key.partition(":")
         thread = codex_user_thread(sid) if tool == "codex" else None
-        if not (p or thread) or not sid:
+        reply = reply_file_state(conn, key) if not (p or thread) and conn.execute(
+            "SELECT 1 FROM replies WHERE session_key=? LIMIT 1", (key,)).fetchone() else {}
+        if not (p or thread or reply) or not sid:
             return False, "找不到这个会话"
-        st = {"tool": tool, "id": sid, "cwd": p["cwd"] if p else thread.cwd, "turn": "ended", "last_ts": 0}
+        cwd = p["cwd"] if p else (thread.cwd if thread else reply.get("cwd", ""))
+        st = dict(reply, tool=tool, id=sid, cwd=cwd, turn="ended", last_ts=0)
     if st["tool"] == "codex":
         if not UUID_RE.match(st["id"]):
             return False, "会话 ID 不对"
@@ -4688,6 +4832,8 @@ class App:
         self.lock = threading.RLock()
         self.token = load_token()
         self.event = threading.Event()
+        self.reply_event = threading.Event()
+        self.replies_ready = threading.Event()
         self.web_event = threading.Event()
         self.web_pending = {}
         self.web_inflight = set()
@@ -4699,6 +4845,23 @@ class App:
                 stats = scan(self.conn, self.cfg)
                 if stats["parsed"]:
                     log("扫描：%(files)d 个文件，解析 %(parsed)d 个，读 %(bytes)d 字节，用时 %(ms)d ms" % stats)
+
+    def reply_index_loop(self):
+        # 首次回填和后续增量共用一个后台线程。读对话文件时不占用看板的锁。
+        conn = None
+        while True:
+            self.reply_event.clear()
+            try:
+                if conn is None:
+                    conn = open_db()
+                sync_reply_index(conn)
+                self.replies_ready.set()
+            except Exception:
+                if conn is not None:
+                    conn.close()
+                    conn = None
+                log("回复索引更新失败：" + traceback.format_exc())
+            self.reply_event.wait(15)
 
     def board(self):
         with self.lock:
@@ -5190,9 +5353,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps(res, ensure_ascii=False))
         if u.path == "/api/sessions":
             q = parse_qs(u.query)
+            words = (q.get("q") or [""])[0]
+            all_search = q.get("handoff") == ["1"]
+            indexing = all_search and bool(words.strip()) and not APP.replies_ready.is_set()
             with APP.lock:
-                res = search_sessions(APP.conn, (q.get("q") or [""])[0], 50, int((q.get("offset") or ["0"])[0]), (q.get("tool") or [""])[0],
-                                      handoff=(q.get("handoff") or [""])[0] == "1")
+                res = search_sessions(APP.conn, words, 50, int((q.get("offset") or ["0"])[0]), (q.get("tool") or [""])[0],
+                                      handoff=all_search)
+            res["replyIndexing"] = indexing
             return self._send(200, json.dumps(res, ensure_ascii=False))
         if u.path == "/api/output-sessions":
             with APP.lock:
@@ -5223,7 +5390,8 @@ class Handler(BaseHTTPRequestHandler):
             history = q.get("favorites") == ["1"]
             with APP.lock:
                 rows = APP.conn.execute("SELECT * FROM prompts WHERE session_key=? ORDER BY ts", (key,)).fetchall()
-                paths = [r["path"] for r in APP.conn.execute("SELECT path FROM files WHERE session_key=?", (key,))]
+                paths = [r["path"] for r in APP.conn.execute(
+                    "SELECT path FROM files WHERE session_key=? UNION SELECT path FROM reply_files WHERE session_key=?", (key, key))]
                 favorites = message_favorites(APP.conn, key) if history and key else []
             tool, _, sid = key.partition(":")
             its, blocks = transcript_history(tool, transcript_paths(tool, sid, paths))
@@ -5256,6 +5424,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/state":
             q = parse_qs(u.query)
             if q.get("refresh"):
+                APP.reply_event.set()
                 APP.maybe_scan(0 if q["refresh"][0] == "force" else 60)
             return self._send(200, json.dumps(APP.board(), ensure_ascii=False))
         return self._send(404, '{"error":"not found"}')
@@ -5274,6 +5443,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps({"ok": ok, "message": msg}, ensure_ascii=False))
         if u.path == "/api/poke":
             APP.event.set()
+            APP.reply_event.set()
             return self._send(200, '{"ok":true}')
         if u.path == "/api/selftest":
             r = run([LARK, "contact", "+get-user", "--as", "user"], timeout=30)
@@ -6040,6 +6210,7 @@ def cmd_serve(args):
     srv = ThreadingHTTPServer(("127.0.0.1", cfg["port"]), Handler)
     APP.maybe_scan(0)
     threading.Thread(target=APP.loop, daemon=True).start()
+    threading.Thread(target=APP.reply_index_loop, daemon=True).start()
     threading.Thread(target=APP.web_title_loop, daemon=True).start()
     threading.Thread(target=lambda: (_guard(fix_cut_links), _guard(backfill_media), _guard(backfill_outputs), _guard(backfill_pr_links)), daemon=True).start()
     log("服务启动，端口 %s" % cfg["port"])

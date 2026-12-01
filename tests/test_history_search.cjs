@@ -32,3 +32,13 @@ test('short terms and links keep literal matching', () => {
   assert.equal(ctx.histSearchClues('共享目录', [later]).length, 0);
   assert.equal(ctx.histSearchClues('https://example.com/很长的中文链接地址', [later]).length, 0);
 });
+
+test('a reply hit opens the matching message even when another message has the same time', () => {
+  const source = html.slice(html.indexOf('function ctxFind('), html.indexOf('function ctxPanel('));
+  vm.runInContext(source, ctx);
+  const items = [
+    { id: 'reply-a', kind: 'it', ts: 3, text: 'The first reply' },
+    { id: 'reply-b', kind: 'it', ts: 3, text: 'The second reply' },
+  ];
+  assert.equal(ctx.ctxFind(items, { kind: 'reply', ts: 3, messageId: 'reply-b' }).at, 1);
+});
